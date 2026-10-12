@@ -43,7 +43,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -2328,11 +2327,6 @@ func (r *KubeVirtDataDownloadReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		return fmt.Errorf("failed to register DataDownload prepared-phase index: %w", err)
 	}
 
-	maxConcurrent := r.MaxConcurrentReconciles
-	if maxConcurrent <= 0 {
-		maxConcurrent = DefaultMaxConcurrentReconciles
-	}
-
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&velerov2alpha1.DataDownload{}).
 		Watches(&velerov2alpha1.DataDownload{},
@@ -2340,9 +2334,7 @@ func (r *KubeVirtDataDownloadReconciler) SetupWithManager(mgr ctrl.Manager) erro
 			builder.WithPredicates(r.slotFreedPredicate()),
 		).
 		WithEventFilter(r.filterKubeVirtDataMoverDownload()).
-		WithOptions(controller.Options{
-			MaxConcurrentReconciles: maxConcurrent,
-		}).
+		WithOptions(dataMoverControllerOptions(r.MaxConcurrentReconciles)).
 		Named("kubevirt-datadownload").
 		Complete(r)
 }

@@ -45,7 +45,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -1772,11 +1771,6 @@ func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		return fmt.Errorf("failed to register DataUpload prepared-phase index: %w", err)
 	}
 
-	maxConcurrent := r.MaxConcurrentReconciles
-	if maxConcurrent <= 0 {
-		maxConcurrent = DefaultMaxConcurrentReconciles
-	}
-
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&velerov2alpha1.DataUpload{}).
 		Watches(&velerov2alpha1.DataUpload{},
@@ -1784,9 +1778,7 @@ func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error 
 			builder.WithPredicates(r.slotFreedPredicate()),
 		).
 		WithEventFilter(r.filterKubeVirtDataMover()).
-		WithOptions(controller.Options{
-			MaxConcurrentReconciles: maxConcurrent,
-		}).
+		WithOptions(dataMoverControllerOptions(r.MaxConcurrentReconciles)).
 		Named("kubevirt-dataupload").
 		Complete(r)
 }
