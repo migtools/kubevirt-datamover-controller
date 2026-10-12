@@ -4487,8 +4487,8 @@ func TestHandlePreparedDataUpload_ConcurrencyLimit(t *testing.T) {
 	// (by CreationTimestamp) so they always outrank du regardless of UID --
 	// these tests exercise the count/limit comparison itself, not ranking
 	// direction (that's TestCountHigherPriorityActiveDataUploads's job). du's
-	// own AcceptedTimestamp is separately seeded to exercise the gate's
-	// advance-on-defer behavior -- ranking never reads it.
+	// own AcceptedTimestamp is seeded so the at-limit case can assert the gate
+	// leaves it untouched -- ranking never reads it.
 	newFixtureWithOthers := func(otherActiveCount int) (*velerov2alpha1.DataUpload, []runtime.Object) {
 		du := &velerov2alpha1.DataUpload{
 			ObjectMeta: metav1.ObjectMeta{
@@ -4612,6 +4612,10 @@ func TestHandlePreparedDataUpload_ConcurrencyLimit(t *testing.T) {
 			APIReader:      withVMBIncludedVolumeTypes(fakeClient, "Full"),
 			DatamoverImage: "quay.io/test/datamover:latest", MaxConcurrentDataMovers: 3,
 		}
+		var before velerov2alpha1.DataUpload
+		if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: du.Name, Namespace: du.Namespace}, &before); err != nil {
+			t.Fatalf("failed to get DataUpload: %v", err)
+		}
 
 		result, err := r.handlePrepared(context.Background(), logr.Discard(), du)
 		if err != nil {
@@ -4635,16 +4639,14 @@ func TestHandlePreparedDataUpload_ConcurrencyLimit(t *testing.T) {
 			t.Error("expected no datamover pod to be created while gated")
 		}
 
-		// First gated pass: AcceptedTimestamp should NOT advance yet -- the
-		// gated-since annotation is set to record when gating started, and the
-		// first interval's elapsed time will be credited on the next gated
-		// reconcile. This preserves pre-gate time (Accepted→Prepared phase
-		// duration) rather than resetting AcceptedTimestamp to now.
-		if updated.Status.AcceptedTimestamp == nil {
-			t.Fatal("AcceptedTimestamp is nil after gated reconcile")
+		// The gate must not write du: any write bumps resourceVersion, and the
+		// resulting Update event would re-enqueue du immediately instead of
+		// after RequeueAfterGated (see checkConcurrentDataMoverLimit).
+		if updated.ResourceVersion != before.ResourceVersion {
+			t.Errorf("resourceVersion = %q, want unchanged %q (gate must not write the DataUpload)", updated.ResourceVersion, before.ResourceVersion)
 		}
-		if updated.Annotations[AnnotationGatedSince] == "" {
-			t.Error("expected gated-since annotation to be set on first gated pass")
+		if updated.Status.AcceptedTimestamp == nil || !updated.Status.AcceptedTimestamp.Time.Equal(baseTime.Time) {
+			t.Errorf("AcceptedTimestamp = %v, want unchanged %v", updated.Status.AcceptedTimestamp, baseTime)
 		}
 	})
 
@@ -10670,9 +10672,10 @@ func TestRequeueAfterGated_DataUpload(t *testing.T) {
 	}
 }
 
-// TestGatedSinceAnnotation_DataUpload verifies the gated-since annotation
-// behavior: set on first gate, advances AcceptedTimestamp on subsequent gates,
-// and cleared on gate open.
+// TestGatedSinceAnnotation_DataUpload verifies that the concurrency gate
+// does not write the DataUpload while gated: no gated-since annotation is
+// set, AcceptedTimestamp is not advanced, and a stale annotation from an
+// older controller version is only cleared when the gate opens.
 func TestGatedSinceAnnotation_DataUpload(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = velerov2alpha1.AddToScheme(scheme)
@@ -10708,7 +10711,7 @@ func TestGatedSinceAnnotation_DataUpload(t *testing.T) {
 		}
 	}
 
-	t.Run("first gated pass sets gated-since annotation without advancing AcceptedTimestamp", func(t *testing.T) {
+	t.Run("gated pass does not write the DataUpload", func(t *testing.T) {
 		du := &velerov2alpha1.DataUpload{
 			ObjectMeta: metav1.ObjectMeta{Name: "du-gated", Namespace: ns, UID: "uid-gated",
 				CreationTimestamp: metav1.NewTime(baseTime.Add(time.Minute))},
@@ -10725,21 +10728,25 @@ func TestGatedSinceAnnotation_DataUpload(t *testing.T) {
 			t.Fatal("expected gated=true")
 		}
 
-		// Annotation should be set
-		if du.Annotations[AnnotationGatedSince] == "" {
-			t.Fatal("expected gated-since annotation to be set on first gated pass")
+		// The gate must not write the CR while gated (any write would
+		// re-enqueue it immediately and hot-loop): no gated-since annotation
+		// is set and AcceptedTimestamp is left untouched.
+		if _, has := du.Annotations[AnnotationGatedSince]; has {
+			t.Error("gated-since annotation should not be set; gate must not write the DataUpload")
 		}
 
-		// AcceptedTimestamp should NOT have been advanced (first pass only records
-		// the timestamp). Compare truncated to seconds since the fake client's
-		// JSON roundtrip strips sub-second precision.
+		// Compare truncated to seconds since the fake client's JSON
+		// roundtrip strips sub-second precision.
 		if du.Status.AcceptedTimestamp.Truncate(time.Second) != acceptedTime.Truncate(time.Second) {
-			t.Errorf("AcceptedTimestamp should not change on first gated pass, got %v, want %v",
+			t.Errorf("AcceptedTimestamp must not change while gated, got %v, want %v",
 				du.Status.AcceptedTimestamp.Time, acceptedTime)
 		}
 	})
 
-	t.Run("subsequent gated pass advances AcceptedTimestamp by elapsed gated time", func(t *testing.T) {
+	t.Run("stale gated-since annotation is left untouched while gated", func(t *testing.T) {
+		// Annotation seeded as if written by an older controller version that
+		// credited gated time to AcceptedTimestamp; the gate must not touch it
+		// while gated (it is cleared when the gate opens).
 		gatedSinceTime := time.Now().Add(-30 * time.Second)
 		du := &velerov2alpha1.DataUpload{
 			ObjectMeta: metav1.ObjectMeta{Name: "du-gated", Namespace: ns, UID: "uid-gated",
@@ -10761,18 +10768,14 @@ func TestGatedSinceAnnotation_DataUpload(t *testing.T) {
 			t.Fatal("expected gated=true")
 		}
 
-		// AcceptedTimestamp should have advanced by roughly 30s (the elapsed gated time)
-		expectedAdvance := time.Since(gatedSinceTime)
-		actualAdvance := du.Status.AcceptedTimestamp.Sub(acceptedTime)
-		// Allow ±2s tolerance for test execution time
-		if actualAdvance < expectedAdvance-2*time.Second || actualAdvance > expectedAdvance+2*time.Second {
-			t.Errorf("AcceptedTimestamp advance = %v, expected roughly %v (within 2s)",
-				actualAdvance.Round(time.Millisecond), expectedAdvance.Round(time.Millisecond))
+		// Neither the annotation nor AcceptedTimestamp may be updated while
+		// gated: the gate must not write the CR.
+		if got := du.Annotations[AnnotationGatedSince]; got != gatedSinceTime.UTC().Format(time.RFC3339) {
+			t.Errorf("gated-since annotation = %q, want untouched %q", got, gatedSinceTime.UTC().Format(time.RFC3339))
 		}
-
-		// gated-since annotation should be updated to now
-		if du.Annotations[AnnotationGatedSince] == "" {
-			t.Fatal("gated-since annotation should still be set")
+		if du.Status.AcceptedTimestamp.Truncate(time.Second) != acceptedTime.Truncate(time.Second) {
+			t.Errorf("AcceptedTimestamp must not be advanced while gated, got %v, want %v",
+				du.Status.AcceptedTimestamp.Time, acceptedTime)
 		}
 	})
 
