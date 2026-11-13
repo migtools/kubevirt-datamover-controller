@@ -43,11 +43,15 @@ import (
 	kubevirtbackupv1alpha1 "kubevirt.io/api/backup/v1alpha1"
 	kubevirtcorev1 "kubevirt.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 const (
@@ -63,11 +67,32 @@ const (
 	// RequeueAfterLong is the longer requeue duration
 	RequeueAfterLong = 30 * time.Second
 
+	// RequeueAfterGated is the safety-net poll interval for DUs/DDs waiting
+	// for a concurrency slot. With event-driven slot notification (Watches on
+	// terminal phase transitions), gated DUs/DDs are promptly re-enqueued when
+	// a peer completes. This longer interval acts only as a fallback in case a
+	// Watch event is missed.
+	RequeueAfterGated = 2 * time.Minute
+
 	// bslValidatedValue is the annotation value indicating BSL validation is complete
 	bslValidatedValue = "true"
 
 	// AnnotationVMBTName is the annotation key for the generated VMBT name on a DataUpload
 	AnnotationVMBTName = "kubevirt-datamover.io/vmbt-name"
+
+	// IndexFieldDataUploadPreparedPhase is the field index key used to narrow
+	// List calls in enqueueWaitingOnSlotOpen to kubevirt DataUploads in the
+	// Prepared phase, avoiding an unfiltered namespace-wide list followed by
+	// in-memory filtering.
+	IndexFieldDataUploadPreparedPhase = "index.kubevirt.dataupload.preparedPhase"
+
+	// AnnotationGatedSince records the wall-clock time at which a DataUpload or
+	// DataDownload first entered the gated state (waiting for a concurrency
+	// slot). Used by checkConcurrentDataMoverLimit to credit only the actual
+	// gated time to AcceptedTimestamp (preserving pre-gate Accepted→Prepared
+	// phase duration) rather than resetting it to time.Now() on every gated
+	// reconcile. Cleared when the gate opens (slot acquired).
+	AnnotationGatedSince = "kubevirt-datamover.oadp.openshift.io/gated-since"
 
 	// k8sGenerateNameRandomLen is the number of random characters K8s appends to GenerateName
 	k8sGenerateNameRandomLen = 5
@@ -1592,6 +1617,24 @@ func isTerminalDataUploadPhase(phase velerov2alpha1.DataUploadPhase) bool {
 	}
 }
 
+// isActiveDataUploadPhase reports whether phase is one of the phases that
+// countHigherPriorityActiveDataUploads counts as occupying a concurrency
+// slot: empty string, New, Accepted, Prepared, InProgress. This is the
+// complement of terminal + Canceling: a DataUpload in Canceling no longer
+// counts as active (the slot is freed), but it's not terminal either until
+// pod cleanup finishes and transitions it to Canceled.
+func isActiveDataUploadPhase(phase velerov2alpha1.DataUploadPhase) bool {
+	switch phase {
+	case "", velerov2alpha1.DataUploadPhaseNew,
+		velerov2alpha1.DataUploadPhaseAccepted,
+		velerov2alpha1.DataUploadPhasePrepared,
+		velerov2alpha1.DataUploadPhaseInProgress:
+		return true
+	default:
+		return false
+	}
+}
+
 // getPodNamespace returns the namespace where datamover pods should run.
 // Uses OADPNamespace if configured, otherwise falls back to the DataUpload's namespace.
 func (r *KubeVirtDataUploadReconciler) getPodNamespace(du *velerov2alpha1.DataUpload) string {
@@ -1678,10 +1721,33 @@ func registerDataUploadNonTerminalPhaseIndex(ctx context.Context, indexer client
 	return indexer.IndexField(ctx, &velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc)
 }
 
+// dataUploadPreparedPhaseIndexFunc is the indexer callback for
+// IndexFieldDataUploadPreparedPhase. Extracted as a named function so
+// SetupWithManager and tests can reference it.
+func dataUploadPreparedPhaseIndexFunc(obj client.Object) []string {
+	du, ok := obj.(*velerov2alpha1.DataUpload)
+	if !ok {
+		return nil
+	}
+	if du.Spec.DataMover == common.DataMoverKubeVirt && du.Status.Phase == velerov2alpha1.DataUploadPhasePrepared {
+		return []string{indexValueTrue}
+	}
+	return nil
+}
+
+// registerDataUploadPreparedPhaseIndex registers a field indexer on DataUpload
+// that returns "true" when Spec.DataMover == kubevirt AND Status.Phase is
+// Prepared. Used by enqueueWaitingOnSlotOpen to narrow List calls. Called from
+// SetupWithManager.
+func registerDataUploadPreparedPhaseIndex(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &velerov2alpha1.DataUpload{}, IndexFieldDataUploadPreparedPhase, dataUploadPreparedPhaseIndexFunc)
+}
+
 // SetupWithManager sets up the controller with the Manager.
 // IndexField registration is fail-fast: if the Velero CRDs are not installed,
 // the controller manager must not start, because the indexed List calls in
-// countHigherPriorityActiveDataUploads and hasOlderActiveDUForVM would fail.
+// countHigherPriorityActiveDataUploads, hasOlderActiveDUForVM, and
+// enqueueWaitingOnSlotOpen would fail.
 func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	ctx := context.Background()
 
@@ -1691,6 +1757,9 @@ func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error 
 	if err := registerDataUploadNonTerminalPhaseIndex(ctx, mgr.GetFieldIndexer()); err != nil {
 		return fmt.Errorf("failed to register DataUpload non-terminal-phase index: %w", err)
 	}
+	if err := registerDataUploadPreparedPhaseIndex(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("failed to register DataUpload prepared-phase index: %w", err)
+	}
 
 	maxConcurrent := r.MaxConcurrentReconciles
 	if maxConcurrent <= 0 {
@@ -1699,6 +1768,10 @@ func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error 
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&velerov2alpha1.DataUpload{}).
+		Watches(&velerov2alpha1.DataUpload{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueWaitingOnSlotOpen),
+			builder.WithPredicates(r.slotFreedPredicate()),
+		).
 		WithEventFilter(r.filterKubeVirtDataMover()).
 		WithOptions(controller.Options{
 			MaxConcurrentReconciles: maxConcurrent,
@@ -1717,6 +1790,104 @@ func (r *KubeVirtDataUploadReconciler) filterKubeVirtDataMover() predicate.Predi
 		}
 		return du.Spec.DataMover == common.DataMoverKubeVirt
 	})
+}
+
+// enqueueWaitingOnSlotOpen is the handler.MapFunc for the secondary Watch.
+// When a kubevirt DataUpload frees a concurrency slot (terminal phase
+// transition, InProgress→Canceling, or deletion while in an active phase),
+// this handler lists all Prepared kubevirt DUs in the same namespace and
+// returns reconcile.Requests for each so they promptly re-evaluate the
+// concurrency gate instead of waiting for the safety-net poll.
+func (r *KubeVirtDataUploadReconciler) enqueueWaitingOnSlotOpen(ctx context.Context, obj client.Object) []reconcile.Request {
+	du, ok := obj.(*velerov2alpha1.DataUpload)
+	if !ok {
+		return nil
+	}
+
+	// Only react to kubevirt datamover DUs
+	if du.Spec.DataMover != common.DataMoverKubeVirt {
+		return nil
+	}
+
+	// Skip if this is a live object (not being deleted) with an active phase —
+	// it still occupies a slot and hasn't freed one. For Update events,
+	// EnqueueRequestsFromMapFunc passes ObjectNew (whose phase is non-active,
+	// per the predicate), so this check passes. For Delete events, the object's
+	// phase is still active (the phase at deletion time), but DeletionTimestamp
+	// is set, so it's correctly recognized as a slot-freeing deletion.
+	if isActiveDataUploadPhase(du.Status.Phase) && du.DeletionTimestamp == nil {
+		return nil
+	}
+
+	// Only when the concurrency limit is enabled
+	if r.MaxConcurrentDataMovers <= 0 {
+		return nil
+	}
+
+	// Use the Prepared-phase field index to narrow the List to only kubevirt
+	// DataUploads in Prepared phase, avoiding an unfiltered namespace-wide
+	// list. Fall back to the unindexed path if the index was not registered.
+	duList := &velerov2alpha1.DataUploadList{}
+	err := r.List(ctx, duList,
+		client.InNamespace(du.Namespace),
+		client.MatchingFields{IndexFieldDataUploadPreparedPhase: indexValueTrue},
+	)
+	if err != nil {
+		// Best-effort: the safety-net poll will catch any missed DUs
+		return nil
+	}
+
+	var requests []reconcile.Request
+	for i := range duList.Items {
+		other := &duList.Items[i]
+		if other.UID == du.UID {
+			continue
+		}
+		requests = append(requests, reconcile.Request{
+			NamespacedName: types.NamespacedName{
+				Name:      other.Name,
+				Namespace: other.Namespace,
+			},
+		})
+	}
+	return requests
+}
+
+// slotFreedPredicate returns a predicate that fires when a DataUpload frees a
+// concurrency slot. This covers three cases:
+//
+//  1. Update: old phase was active ("", New, Accepted, Prepared, InProgress)
+//     AND new phase is NOT active. This catches terminal transitions
+//     (InProgress→Completed/Failed) AND InProgress→Canceling (the slot frees
+//     at Canceling because countHigherPriorityActiveDataUploads doesn't count
+//     Canceling as active).
+//  2. Delete: the deleted object's phase was active. This catches DU/DD
+//     deletion during any active phase (backup deletion, manual cleanup).
+//  3. Create: always false — a new DU doesn't free a slot.
+func (r *KubeVirtDataUploadReconciler) slotFreedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return false },
+		GenericFunc: func(e event.GenericEvent) bool { return false },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			du, ok := e.Object.(*velerov2alpha1.DataUpload)
+			if !ok {
+				return false
+			}
+			return isActiveDataUploadPhase(du.Status.Phase)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldDU, ok := e.ObjectOld.(*velerov2alpha1.DataUpload)
+			if !ok {
+				return false
+			}
+			newDU, ok := e.ObjectNew.(*velerov2alpha1.DataUpload)
+			if !ok {
+				return false
+			}
+			// Fire when old phase was active AND new phase is NOT active
+			return isActiveDataUploadPhase(oldDU.Status.Phase) && !isActiveDataUploadPhase(newDU.Status.Phase)
+		},
+	}
 }
 
 // ensureTempPVC creates or retrieves the temporary PVC for backup output.
@@ -2263,9 +2434,14 @@ func (r *KubeVirtDataUploadReconciler) hasOlderActiveDUForVM(ctx context.Context
 // MaxConcurrentDataMovers, called from handlePrepared right after the
 // existing-pod idempotency check -- before any of the BSL/VMB/PV-rebind
 // lookups that only exist to build the pod, since none of that work is
-// needed while gated. Returns gated=true (with a RequeueAfterLong result)
+// needed while gated. Returns gated=true (with a RequeueAfterGated result)
 // when du must wait its turn; gated=false when it's clear to proceed
 // (including when the limit is disabled, MaxConcurrentDataMovers <= 0).
+//
+// The primary wake-up path is event-driven: a secondary Watch on DataUpload
+// fires enqueueWaitingOnSlotOpen when a peer reaches a terminal phase,
+// immediately re-enqueuing gated DUs. RequeueAfterGated (2m) acts only as a
+// safety-net poll in case a Watch event is missed.
 func (r *KubeVirtDataUploadReconciler) checkConcurrentDataMoverLimit(ctx context.Context, logger logr.Logger, du *velerov2alpha1.DataUpload) (gated bool, result ctrl.Result, err error) {
 	if r.MaxConcurrentDataMovers <= 0 {
 		return false, ctrl.Result{}, nil
@@ -2276,23 +2452,36 @@ func (r *KubeVirtDataUploadReconciler) checkConcurrentDataMoverLimit(ctx context
 		return false, ctrl.Result{}, err
 	}
 	if higherPriorityCount < r.MaxConcurrentDataMovers {
+		// Gate opening: clear the gated-since annotation if this DU was
+		// previously gated. The annotation is only present if a prior reconcile
+		// entered the gated path below, so the delete is a no-op for DUs that
+		// were never gated.
+		if _, hasGatedSince := du.Annotations[AnnotationGatedSince]; hasGatedSince {
+			delete(du.Annotations, AnnotationGatedSince)
+			if err := r.Update(ctx, du); err != nil {
+				return false, ctrl.Result{}, fmt.Errorf("failed to clear gated-since annotation: %w", err)
+			}
+			logger.Info("Gate opened, cleared gated-since annotation")
+		}
 		return false, ctrl.Result{}, nil
 	}
 
 	logger.Info("Deferring datamover pod creation, at concurrent data mover limit",
 		"higherPriorityCount", higherPriorityCount, "limit", r.MaxConcurrentDataMovers)
 	// Waiting for a concurrent-data-mover slot is intentional throttling, not a
-	// stalled operation -- advance AcceptedTimestamp by the same duration we're
-	// about to wait so this deferral doesn't consume the DataUpload's
+	// stalled operation -- advance AcceptedTimestamp by exactly the wall-clock
+	// time this DU spent gated so this deferral doesn't consume the DataUpload's
 	// Spec.OperationTimeout budget (checked unconditionally on every reconcile
-	// in Reconcile, before dispatch reaches handlePrepared). A genuinely stuck
-	// higher-priority peer still ages out normally (its own AcceptedTimestamp
-	// is untouched by this), freeing this DU's slot once that peer times out
-	// or completes -- so this can't cause indefinite starvation, only push the
-	// deadline out for as long as this DU is legitimately waiting its turn.
+	// in Reconcile, before dispatch reaches handlePrepared). Pre-gate time
+	// (Accepted→Prepared) is preserved by crediting only gated time, not
+	// resetting AcceptedTimestamp to now. A genuinely stuck higher-priority
+	// peer still ages out normally (its own AcceptedTimestamp is untouched by
+	// this), freeing this DU's slot once that peer times out or completes --
+	// so this can't cause indefinite starvation, only push the deadline out
+	// for as long as this DU is legitimately waiting its turn.
 	if du.Status.AcceptedTimestamp != nil {
 		// Re-fetch immediately before writing: this path runs every
-		// RequeueAfterLong for as long as du stays gated -- potentially many
+		// RequeueAfterGated for as long as du stays gated -- potentially many
 		// times over a long queue wait -- far more often than any other write
 		// in this reconciler, so it's the one most likely to collide with a
 		// concurrent external update (e.g. an annotation patch) and hit a
@@ -2303,15 +2492,39 @@ func (r *KubeVirtDataUploadReconciler) checkConcurrentDataMoverLimit(ctx context
 		if getErr := r.Get(ctx, client.ObjectKeyFromObject(du), latest); getErr != nil {
 			logger.Error(getErr, "Failed to re-fetch DataUpload before advancing AcceptedTimestamp, skipping this cycle's advance")
 		} else if latest.Status.AcceptedTimestamp != nil {
-			advanced := metav1.NewTime(latest.Status.AcceptedTimestamp.Add(RequeueAfterLong))
-			latest.Status.AcceptedTimestamp = &advanced
+			now := time.Now()
+			if latest.Annotations == nil {
+				latest.Annotations = make(map[string]string)
+			}
+			gatedSinceStr, hasGatedSince := latest.Annotations[AnnotationGatedSince]
+			if !hasGatedSince {
+				// First gated pass: record when gating started. AcceptedTimestamp
+				// is NOT advanced yet -- the first interval's elapsed time will
+				// be credited on the next gated reconcile.
+				latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
+				logger.Info("First gated pass, recording gated-since timestamp")
+			} else {
+				// Subsequent gated pass: credit only the elapsed gated time.
+				gatedSince, parseErr := time.Parse(time.RFC3339, gatedSinceStr)
+				if parseErr != nil {
+					logger.Error(parseErr, "Failed to parse gated-since annotation, resetting")
+					latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
+				} else {
+					elapsed := now.Sub(gatedSince)
+					advanced := metav1.NewTime(latest.Status.AcceptedTimestamp.Add(elapsed))
+					latest.Status.AcceptedTimestamp = &advanced
+					latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
+					logger.Info("Advancing AcceptedTimestamp by gated elapsed time",
+						"elapsed", elapsed.Round(time.Millisecond))
+				}
+			}
 			if err := r.Update(ctx, latest); err != nil {
 				return false, ctrl.Result{}, fmt.Errorf("failed to advance AcceptedTimestamp while gated: %w", err)
 			}
 			*du = *latest
 		}
 	}
-	return true, ctrl.Result{RequeueAfter: RequeueAfterLong}, nil
+	return true, ctrl.Result{RequeueAfter: RequeueAfterGated}, nil
 }
 
 // countHigherPriorityActiveDataUploads counts kubevirt-datamover DataUploads
