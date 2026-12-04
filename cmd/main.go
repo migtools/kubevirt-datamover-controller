@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/migtools/kubevirt-datamover-controller/internal/controller"
+	"github.com/migtools/kubevirt-datamover-controller/internal/tlsprofile"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/common"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/downloader"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/uploader"
@@ -102,6 +103,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
+	var tlsMinVersion, tlsCipherSuites, tlsCurvePreferences string
 	var maxConcurrentReconciles int
 	var datamoverImage string
 	var datamoverImagePullPolicy string
@@ -127,6 +129,15 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.StringVar(&tlsMinVersion, "tls-min-version", "",
+		"Minimum TLS version for the metrics and webhook servers (e.g. VersionTLS12). "+
+			"Set by the OADP operator from the cluster TLSSecurityProfile.")
+	flag.StringVar(&tlsCipherSuites, "tls-cipher-suites", "",
+		"Comma-separated TLS cipher suites (OpenSSL names, e.g. ECDHE-RSA-AES128-GCM-SHA256) "+
+			"for the metrics and webhook servers. Set by the OADP operator.")
+	flag.StringVar(&tlsCurvePreferences, "tls-curve-preferences", "",
+		"Comma-separated TLS groups (e.g. X25519MLKEM768,X25519,secp256r1) for the metrics and "+
+			"webhook servers. Set by the OADP operator from the cluster TLSSecurityProfile.")
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 3,
 		"Maximum number of concurrent reconciles for the KubeVirt DataUpload and DataDownload controllers")
 	flag.StringVar(&datamoverImage, "datamover-image", common.DefaultDatamoverImage,
@@ -188,6 +199,23 @@ func main() {
 
 	if !enableHTTP2 {
 		tlsOpts = append(tlsOpts, disableHTTP2)
+	}
+
+	// Enforce the cluster TLS security profile supplied by the managing OADP
+	// operator (minimum version, cipher suites, and curve/group preferences
+	// including the post-quantum X25519MLKEM768 hybrid) on the metrics and
+	// webhook servers. Empty flags leave controller-runtime defaults in place.
+	profileTLSOpt, unsupportedTLS, err := tlsprofile.Option(tlsMinVersion, tlsCipherSuites, tlsCurvePreferences)
+	if err != nil {
+		setupLog.Error(err, "invalid TLS profile flags")
+		os.Exit(1)
+	}
+	if len(unsupportedTLS) > 0 {
+		setupLog.Info("TLS profile contains entries unsupported by Go; they will be ignored",
+			"unsupported", unsupportedTLS)
+	}
+	if profileTLSOpt != nil {
+		tlsOpts = append(tlsOpts, profileTLSOpt)
 	}
 
 	// Initial webhook TLS options
