@@ -40,6 +40,8 @@ import (
 	kubevirtbackupv1alpha1 "kubevirt.io/api/backup/v1alpha1"
 	kubevirtcorev1 "kubevirt.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -144,8 +146,10 @@ func main() {
 		"Image to use for datamover pods")
 	flag.StringVar(&datamoverImagePullPolicy, "datamover-image-pull-policy", "Always",
 		"Image pull policy for datamover pods (Always, IfNotPresent, Never)")
-	flag.StringVar(&oadpNamespace, "oadp-namespace", "openshift-adp",
-		"Namespace where OADP/Velero resources are located")
+	flag.StringVar(&oadpNamespace, "oadp-namespace", common.DefaultOADPNamespace,
+		"Namespace where OADP/Velero resources are located. Defaults to $"+common.EnvWatchNamespace+
+			" when set, otherwise "+common.DefaultOADPNamespace+". DataUploads and DataDownloads "+
+			"outside this namespace are ignored.")
 	flag.IntVar(&maxIncrementalBackups, "max-incremental-backups", 0,
 		"Maximum number of incremental backups per VM before forcing a full backup (0 = unlimited)")
 	flag.IntVar(&maxConcurrentDataMovers, "max-concurrent-data-movers", common.DefaultMaxConcurrentDataMovers,
@@ -159,6 +163,20 @@ func main() {
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+
+	oadpNamespaceFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "oadp-namespace" {
+			oadpNamespaceFlagSet = true
+		}
+	})
+	resolvedNamespace, err := common.ResolveOADPNamespace(oadpNamespace, oadpNamespaceFlagSet,
+		os.Getenv(common.EnvWatchNamespace))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid OADP namespace: %v\n", err)
+		os.Exit(1)
+	}
+	oadpNamespace = resolvedNamespace
 
 	if maxIncrementalBackups < 0 {
 		fmt.Fprintln(os.Stderr, "--max-incremental-backups must be >= 0")
@@ -185,6 +203,7 @@ func main() {
 	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	setupLog.Info("Watching DataUploads and DataDownloads only in the OADP namespace", "namespace", oadpNamespace)
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -277,6 +296,21 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "987b98ca.openshift.io",
+		// Only cache DataUploads and DataDownloads from the OADP namespace.
+		// Velero creates them only there; copies in other namespaces are
+		// user-created and must never reach the reconcilers. Other types
+		// (VMs, PVCs, VMBs, Pods) stay cluster-wide because the controller
+		// works with them in VM namespaces.
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&velerov2alpha1api.DataUpload{}: {
+					Namespaces: map[string]cache.Config{oadpNamespace: {}},
+				},
+				&velerov2alpha1api.DataDownload{}: {
+					Namespaces: map[string]cache.Config{oadpNamespace: {}},
+				},
+			},
+		},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly

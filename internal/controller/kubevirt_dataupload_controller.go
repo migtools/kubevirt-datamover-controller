@@ -147,6 +147,15 @@ type KubeVirtDataUploadReconciler struct {
 func (r *KubeVirtDataUploadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
+	// Only DataUploads in the OADP namespace are trusted. The manager cache and
+	// the watch predicate already filter on this; checking again here keeps the
+	// reconciler safe if either is ever changed.
+	if !common.IsOADPNamespace(req.Namespace, r.OADPNamespace) {
+		logger.V(1).Info("Ignoring DataUpload outside the OADP namespace",
+			"dataUpload", req.NamespacedName, "oadpNamespace", r.OADPNamespace)
+		return ctrl.Result{}, nil
+	}
+
 	// Fetch the DataUpload
 	dataUpload := &velerov2alpha1.DataUpload{}
 	if err := r.Get(ctx, req.NamespacedName, dataUpload); err != nil {
@@ -1708,15 +1717,16 @@ func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Complete(r)
 }
 
-// filterKubeVirtDataMover returns a predicate that filters for DataUploads
-// where Spec.DataMover is "kubevirt"
+// filterKubeVirtDataMover returns a predicate that filters for DataUploads in
+// the OADP namespace where Spec.DataMover is "kubevirt"
 func (r *KubeVirtDataUploadReconciler) filterKubeVirtDataMover() predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		du, ok := obj.(*velerov2alpha1.DataUpload)
 		if !ok {
 			return false
 		}
-		return du.Spec.DataMover == common.DataMoverKubeVirt
+		return du.Spec.DataMover == common.DataMoverKubeVirt &&
+			common.IsOADPNamespace(du.Namespace, r.OADPNamespace)
 	})
 }
 
