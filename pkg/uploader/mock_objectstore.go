@@ -25,7 +25,7 @@ import (
 	"sync"
 	"time"
 
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 )
 
 // Compile-time check that MockObjectStore implements velero.ObjectStore

@@ -41,7 +41,7 @@ import (
 	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 )
 
 // Compile-time check that S3ObjectStore implements velero.ObjectStore
