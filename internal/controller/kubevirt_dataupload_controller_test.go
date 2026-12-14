@@ -2909,8 +2909,8 @@ func TestHandleInProgressDataUpload_SyncsProgress(t *testing.T) {
 	}
 	var updated velerov2alpha1.DataUpload
 	_ = fakeClient.Get(context.Background(), types.NamespacedName{Name: du.Name, Namespace: du.Namespace}, &updated)
-	if updated.Status.Progress.TotalBytes != 2048 || updated.Status.IncrementalBytes != 512 || updated.Status.Progress.BytesDone != 1024 {
-		t.Errorf("progress mismatch: got total=%d inc=%d done=%d", updated.Status.Progress.TotalBytes, updated.Status.IncrementalBytes, updated.Status.Progress.BytesDone)
+	if updated.Status.Progress.TotalBytes != 2048 || updated.Status.IncrementalBytes == nil || *updated.Status.IncrementalBytes != 512 || updated.Status.Progress.BytesDone != 1024 {
+		t.Errorf("progress mismatch: got total=%d inc=%v done=%d", updated.Status.Progress.TotalBytes, updated.Status.IncrementalBytes, updated.Status.Progress.BytesDone)
 	}
 }
 
