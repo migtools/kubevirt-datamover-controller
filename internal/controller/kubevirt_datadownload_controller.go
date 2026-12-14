@@ -1225,13 +1225,11 @@ func (r *KubeVirtDataDownloadReconciler) ensureScratchPVCWithRole(
 
 	podNamespace := r.getPodNamespace(dd)
 	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: safeGenerateNamePrefix(generateNamePrefix, 63),
-			Namespace:    podNamespace,
-			Labels:       pvcLabels,
-			Annotations: map[string]string{
-				common.AnnotationDataDownloadName: dd.Name,
-			},
+		GenerateName: safeGenerateNamePrefix(generateNamePrefix, 63),
+		Namespace:    podNamespace,
+		Labels:       pvcLabels,
+		Annotations: map[string]string{
+			common.AnnotationDataDownloadName: dd.Name,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: accessModes,
