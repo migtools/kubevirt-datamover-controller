@@ -1400,11 +1400,12 @@ func (r *KubeVirtDataUploadReconciler) syncProgressFromPod(ctx context.Context, 
 			inc = total
 		}
 
-		if du.Status.Progress.TotalBytes != total || du.Status.Progress.BytesDone != done || du.Status.IncrementalBytes != inc {
+		incrementalChanged := du.Status.IncrementalBytes == nil || *du.Status.IncrementalBytes != inc
+		if du.Status.Progress.TotalBytes != total || du.Status.Progress.BytesDone != done || incrementalChanged {
 			patch := client.MergeFrom(du.DeepCopy())
 			du.Status.Progress.TotalBytes = total
 			du.Status.Progress.BytesDone = done
-			du.Status.IncrementalBytes = inc
+			du.Status.IncrementalBytes = &inc
 			if err := r.Patch(ctx, du, patch); err != nil {
 				logger.Error(err, "Failed to patch DataUpload progress")
 			}
