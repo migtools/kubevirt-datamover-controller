@@ -34,7 +34,7 @@ import (
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 )
 
 // Compile-time check that GCPObjectStore implements velero.ObjectStore
