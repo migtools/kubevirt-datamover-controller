@@ -30,9 +30,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/common"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/uploader"
-	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -1425,11 +1425,12 @@ func (r *KubeVirtDataUploadReconciler) syncProgressFromPod(ctx context.Context, 
 			inc = total
 		}
 
-		if du.Status.Progress.TotalBytes != total || du.Status.Progress.BytesDone != done || du.Status.IncrementalBytes != inc {
+		incrementalChanged := du.Status.IncrementalBytes == nil || *du.Status.IncrementalBytes != inc
+		if du.Status.Progress.TotalBytes != total || du.Status.Progress.BytesDone != done || incrementalChanged {
 			patch := client.MergeFrom(du.DeepCopy())
 			du.Status.Progress.TotalBytes = total
 			du.Status.Progress.BytesDone = done
-			du.Status.IncrementalBytes = inc
+			du.Status.IncrementalBytes = &inc
 			if err := r.Patch(ctx, du, patch); err != nil {
 				logger.Error(err, "Failed to patch DataUpload progress")
 			}
@@ -1916,15 +1917,13 @@ func (r *KubeVirtDataUploadReconciler) ensureTempPVC(ctx context.Context, logger
 
 	// Create new PVC
 	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: safeGenerateNamePrefix(fmt.Sprintf("kubevirt-backup-%s-", du.Name), 63),
-			Namespace:    namespace,
-			Labels: map[string]string{
-				common.LabelDataUploadUID: string(du.UID),
-			},
-			Annotations: map[string]string{
-				common.AnnotationDataUploadName: du.Name,
-			},
+		GenerateName: safeGenerateNamePrefix(fmt.Sprintf("kubevirt-backup-%s-", du.Name), 63),
+		Namespace:    namespace,
+		Labels: map[string]string{
+			common.LabelDataUploadUID: string(du.UID),
+		},
+		Annotations: map[string]string{
+			common.AnnotationDataUploadName: du.Name,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{
@@ -2137,17 +2136,15 @@ func (r *KubeVirtDataUploadReconciler) prepareVMBackupTracker(ctx context.Contex
 	// Create new VMBT
 	apiGroup := "kubevirt.io"
 	vmbt := &kubevirtbackupv1alpha1.VirtualMachineBackupTracker{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: safeGenerateNamePrefix(fmt.Sprintf("vmbt-%s-", vmName), 63),
-			Namespace:    vmNamespace,
-			Labels: map[string]string{
-				common.LabelVMNameHash:    common.HashForLabel(vmName),
-				common.LabelDataUploadUID: string(du.UID),
-			},
-			Annotations: map[string]string{
-				common.AnnotationDataUploadName: du.Name,
-				common.AnnotationVMName:         vmName,
-			},
+		GenerateName: safeGenerateNamePrefix(fmt.Sprintf("vmbt-%s-", vmName), 63),
+		Namespace:    vmNamespace,
+		Labels: map[string]string{
+			common.LabelVMNameHash:    common.HashForLabel(vmName),
+			common.LabelDataUploadUID: string(du.UID),
+		},
+		Annotations: map[string]string{
+			common.AnnotationDataUploadName: du.Name,
+			common.AnnotationVMName:         vmName,
 		},
 		Spec: kubevirtbackupv1alpha1.VirtualMachineBackupTrackerSpec{
 			Source: corev1.TypedLocalObjectReference{

@@ -21,7 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	velerov2alpha1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
+	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubevirtcorev1 "kubevirt.io/api/core/v1"
@@ -45,10 +45,8 @@ func TestGetVMReference(t *testing.T) {
 		{
 			name: "no annotations",
 			dataUpload: &velerov2alpha1api.DataUpload{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-du",
-					Namespace: "velero",
-				},
+				Name:      "test-du",
+				Namespace: "velero",
 			},
 			expectError:   true,
 			errorContains: "has no annotations",
@@ -56,12 +54,10 @@ func TestGetVMReference(t *testing.T) {
 		{
 			name: "missing vm-name annotation",
 			dataUpload: &velerov2alpha1api.DataUpload{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-du",
-					Namespace: "velero",
-					Annotations: map[string]string{
-						"some-other-annotation": "value",
-					},
+				Name:      "test-du",
+				Namespace: "velero",
+				Annotations: map[string]string{
+					"some-other-annotation": "value",
 				},
 			},
 			expectError:   true,
@@ -70,12 +66,10 @@ func TestGetVMReference(t *testing.T) {
 		{
 			name: "empty vm-name annotation",
 			dataUpload: &velerov2alpha1api.DataUpload{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-du",
-					Namespace: "velero",
-					Annotations: map[string]string{
-						AnnotationVMName: "",
-					},
+				Name:      "test-du",
+				Namespace: "velero",
+				Annotations: map[string]string{
+					AnnotationVMName: "",
 				},
 			},
 			expectError:   true,
