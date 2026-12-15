@@ -32,6 +32,7 @@ linters:
     modernize:
       disable:
         - omitzero
+        # TODO(oadp): re-enable after auditing the ~480 pre-existing nested ObjectMeta literals
         - embedlit
   exclusions:
     generated: lax

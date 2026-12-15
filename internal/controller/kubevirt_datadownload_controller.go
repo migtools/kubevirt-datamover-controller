@@ -27,9 +27,9 @@ import (
 	"github.com/migtools/kubevirt-datamover-controller/pkg/common"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/downloader"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/uploader"
-	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -1225,13 +1225,11 @@ func (r *KubeVirtDataDownloadReconciler) ensureScratchPVCWithRole(
 
 	podNamespace := r.getPodNamespace(dd)
 	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: safeGenerateNamePrefix(generateNamePrefix, 63),
-			Namespace:    podNamespace,
-			Labels:       pvcLabels,
-			Annotations: map[string]string{
-				common.AnnotationDataDownloadName: dd.Name,
-			},
+		GenerateName: safeGenerateNamePrefix(generateNamePrefix, 63),
+		Namespace:    podNamespace,
+		Labels:       pvcLabels,
+		Annotations: map[string]string{
+			common.AnnotationDataDownloadName: dd.Name,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: accessModes,
@@ -1572,6 +1570,34 @@ func (r *KubeVirtDataDownloadReconciler) buildDownloaderPodConfig(
 	}, nil
 }
 
+func (r *KubeVirtDataDownloadReconciler) syncProgressFromPod(ctx context.Context, logger logr.Logger, dd *velerov2alpha1.DataDownload, pod *corev1.Pod) {
+	if pod.Annotations == nil {
+		return
+	}
+	totalStr := pod.Annotations[common.AnnotationProgressTotalBytes]
+	doneStr := pod.Annotations[common.AnnotationProgressBytesDone]
+
+	if totalStr != "" && doneStr != "" {
+		total, err := strconv.ParseInt(totalStr, 10, 64)
+		if err != nil {
+			logger.V(1).Info("Failed to parse total bytes", "value", totalStr, "error", err)
+		}
+		done, err := strconv.ParseInt(doneStr, 10, 64)
+		if err != nil {
+			logger.V(1).Info("Failed to parse bytes done", "value", doneStr, "error", err)
+		}
+
+		if dd.Status.Progress.TotalBytes != total || dd.Status.Progress.BytesDone != done {
+			patch := client.MergeFrom(dd.DeepCopy())
+			dd.Status.Progress.TotalBytes = total
+			dd.Status.Progress.BytesDone = done
+			if err := r.Patch(ctx, dd, patch); err != nil {
+				logger.Error(err, "Failed to patch DataDownload progress")
+			}
+		}
+	}
+}
+
 // handleInProgress processes DataDownloads in InProgress phase.
 // Monitors the downloader pod; on success, rebinds the scratch PV into the restore
 // target namespace under the exact PVC name Velero created, then transitions to
@@ -1581,7 +1607,7 @@ func (r *KubeVirtDataDownloadReconciler) handleInProgress(ctx context.Context, l
 
 	// Idempotent resume: if a prior reconcile already completed the rebind (scratch
 	// PVC deleted, target PVC bound to the rebound PV) but failed to persist the
-	// Completed phase afterward -- e.g. a transient API error on updatePhase -- the
+	// Completed phase update afterward -- e.g. a transient API error on updatePhase -- the
 	// scratch PVC and possibly the pod are already gone, and re-attempting the
 	// rebind would fail. Detect this by checking whether the target PVC is already
 	// bound to a PV carrying this DataDownload's UID label, and finish idempotently
@@ -1635,6 +1661,8 @@ func (r *KubeVirtDataDownloadReconciler) handleInProgress(ctx context.Context, l
 	case corev1.PodSucceeded:
 		logger.Info("Downloader pod completed successfully", "pod", pod.Name)
 
+		r.syncProgressFromPod(ctx, logger, dd, pod)
+
 		// Record the success on the DataDownload BEFORE deleting the pod (see
 		// AnnotationDownloaderPodSucceeded's doc comment): the strict cleanup
 		// below routinely errors while the pod is still terminating, and the
@@ -1670,6 +1698,8 @@ func (r *KubeVirtDataDownloadReconciler) handleInProgress(ctx context.Context, l
 		failureMessage := extractPodFailureMessage(pod)
 		logger.Error(nil, "Downloader pod failed", "pod", pod.Name, "message", failureMessage)
 
+		r.syncProgressFromPod(ctx, logger, dd, pod)
+
 		r.emitPodLogs(ctx, logger, pod)
 
 		// Skip cleanup on failure to preserve resources (pod, scratch PVC) for debugging.
@@ -1681,6 +1711,8 @@ func (r *KubeVirtDataDownloadReconciler) handleInProgress(ctx context.Context, l
 		return ctrl.Result{}, nil
 
 	case corev1.PodPending, corev1.PodRunning:
+		r.syncProgressFromPod(ctx, logger, dd, pod)
+
 		logger.V(1).Info("Downloader pod still running", "pod", pod.Name, "phase", pod.Status.Phase)
 		return ctrl.Result{RequeueAfter: RequeueAfterShort}, nil
 
@@ -2115,7 +2147,11 @@ func (r *KubeVirtDataDownloadReconciler) checkConcurrentDataMoverLimit(ctx conte
 // covers.
 func (r *KubeVirtDataDownloadReconciler) countHigherPriorityActiveDataDownloads(ctx context.Context, dd *velerov2alpha1.DataDownload) (int, error) {
 	ddList := &velerov2alpha1.DataDownloadList{}
-	if err := r.List(ctx, ddList, client.InNamespace(dd.Namespace)); err != nil {
+	listOpts := []client.ListOption{
+		client.InNamespace(dd.Namespace),
+		client.MatchingFields{IndexFieldDataDownloadActivePhase: indexValueTrue},
+	}
+	if err := r.List(ctx, ddList, listOpts...); err != nil {
 		return 0, fmt.Errorf("failed to list DataDownloads: %w", err)
 	}
 
@@ -2123,16 +2159,6 @@ func (r *KubeVirtDataDownloadReconciler) countHigherPriorityActiveDataDownloads(
 	for i := range ddList.Items {
 		other := &ddList.Items[i]
 		if other.UID == dd.UID {
-			continue
-		}
-		if other.Spec.DataMover != common.DataMoverKubeVirt {
-			continue
-		}
-		switch other.Status.Phase {
-		case velerov2alpha1.DataDownloadPhaseAccepted,
-			velerov2alpha1.DataDownloadPhasePrepared,
-			velerov2alpha1.DataDownloadPhaseInProgress:
-		default:
 			continue
 		}
 		if outranksDataDownload(other, dd) {
@@ -2196,8 +2222,49 @@ func (r *KubeVirtDataDownloadReconciler) findPodForDataDownload(ctx context.Cont
 	return findPodByUID(ctx, r.Client, r.APIReader, common.LabelDataDownloadUID, string(dd.UID), namespace)
 }
 
+// IndexFieldDataDownloadActivePhase is the field index key for DataDownloads in
+// an active phase (Accepted, Prepared, InProgress) with DataMover == kubevirt.
+// Used by countHigherPriorityActiveDataDownloads to pre-filter List results
+// instead of iterating all DataDownloads in the namespace.
+const IndexFieldDataDownloadActivePhase = "index.kubevirt.datadownload.activePhase"
+
+// dataDownloadActivePhaseIndexFunc is the indexer callback for
+// IndexFieldDataDownloadActivePhase. Extracted as a named package-level
+// function so tests can reference it directly.
+func dataDownloadActivePhaseIndexFunc(obj client.Object) []string {
+	dd, ok := obj.(*velerov2alpha1.DataDownload)
+	if !ok {
+		return nil
+	}
+	if dd.Spec.DataMover != common.DataMoverKubeVirt {
+		return nil
+	}
+	switch dd.Status.Phase {
+	case velerov2alpha1.DataDownloadPhaseAccepted,
+		velerov2alpha1.DataDownloadPhasePrepared,
+		velerov2alpha1.DataDownloadPhaseInProgress:
+		return []string{indexValueTrue}
+	default:
+		return nil
+	}
+}
+
+// registerDataDownloadActivePhaseIndex registers a field indexer on
+// DataDownload that returns "true" when Spec.DataMover == kubevirt AND
+// Status.Phase is one of Accepted, Prepared, or InProgress. Called from
+// SetupWithManager; errors are fatal.
+func registerDataDownloadActivePhaseIndex(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &velerov2alpha1.DataDownload{}, IndexFieldDataDownloadActivePhase, dataDownloadActivePhaseIndexFunc)
+}
+
 // SetupWithManager sets up the controller with the Manager
 func (r *KubeVirtDataDownloadReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	ctx := context.Background()
+
+	if err := registerDataDownloadActivePhaseIndex(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("failed to register DataDownload active-phase index: %w", err)
+	}
+
 	maxConcurrent := r.MaxConcurrentReconciles
 	if maxConcurrent <= 0 {
 		maxConcurrent = DefaultMaxConcurrentReconciles

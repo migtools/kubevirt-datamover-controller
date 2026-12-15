@@ -30,9 +30,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/common"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/uploader"
-	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -640,7 +640,7 @@ func (r *KubeVirtDataUploadReconciler) handleAccepted(ctx context.Context, logge
 // conditionComplete is KubeVirt nightly (v1.20.0+) virt-controller's renamed
 // replacement for VirtualMachineBackup's "Done" condition type. Our vendored
 // kubevirt.io/api (v1.8.0-alpha.0) predates the rename and has no
-// ConditionComplete constant of its own, so it's declared here as the raw
+// ConditionComplete constant of its own, so it is declared here as the raw
 // string literal virt-controller actually emits. Without recognizing both
 // names, evaluateVMBackupStatus/isVMBTerminal never see doneCond populated
 // against a nightly cluster and loop "VirtualMachineBackup in progress,
@@ -1224,8 +1224,10 @@ func (r *KubeVirtDataUploadReconciler) handlePrepared(ctx context.Context, logge
 		return ctrl.Result{}, nil
 	}
 
+	rawSize := r.getRawBackupSize(ctx, logger, du, vmRef.Namespace)
+
 	// Build datamover pod config - now using OADP namespace and rebound PVC
-	podConfig, err := r.buildDatamoverPodConfig(du, bsl, vmb, vmRef, backupType, expectedBackupType, checkpointName, vmbtName)
+	podConfig, err := r.buildDatamoverPodConfig(du, bsl, vmb, vmRef, backupType, expectedBackupType, checkpointName, vmbtName, rawSize)
 	if err != nil {
 		logger.Error(err, "Failed to build datamover pod config")
 		if err := r.updatePhase(ctx, du, velerov2alpha1.DataUploadPhaseFailed, fmt.Sprintf("Failed to build pod config: %v", err)); err != nil {
@@ -1291,6 +1293,12 @@ func (r *KubeVirtDataUploadReconciler) handleInProgress(ctx context.Context, log
 			if !r.cleanupDatamoverResources(ctx, logger, du, podNamespace) {
 				return ctrl.Result{RequeueAfter: RequeueAfterShort}, nil
 			}
+
+			vmRef, _ := common.GetVMReference(du)
+			if vmRef != nil {
+				r.cleanupVMBackupResources(ctx, logger, du, vmRef.Namespace)
+			}
+
 			if err := r.updatePhase(ctx, du, velerov2alpha1.DataUploadPhaseCompleted, "Data upload completed"); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -1309,6 +1317,8 @@ func (r *KubeVirtDataUploadReconciler) handleInProgress(ctx context.Context, log
 	case corev1.PodSucceeded:
 		logger.Info("Datamover pod completed successfully", "pod", pod.Name)
 
+		r.syncProgressFromPod(ctx, logger, du, pod)
+
 		if du.Annotations[common.AnnotationDatamoverPodSucceeded] != bslValidatedValue {
 			r.emitPodLogs(ctx, logger, pod)
 			if err := r.markDatamoverPodSucceeded(ctx, du); err != nil {
@@ -1323,6 +1333,11 @@ func (r *KubeVirtDataUploadReconciler) handleInProgress(ctx context.Context, log
 			return ctrl.Result{RequeueAfter: RequeueAfterShort}, nil
 		}
 
+		vmRef, _ := common.GetVMReference(du)
+		if vmRef != nil {
+			r.cleanupVMBackupResources(ctx, logger, du, vmRef.Namespace)
+		}
+
 		if err := r.updatePhase(ctx, du, velerov2alpha1.DataUploadPhaseCompleted, "Data upload completed"); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -1331,6 +1346,8 @@ func (r *KubeVirtDataUploadReconciler) handleInProgress(ctx context.Context, log
 	case corev1.PodFailed:
 		failureMessage := extractPodFailureMessage(pod)
 		logger.Error(nil, "Datamover pod failed", "pod", pod.Name, "message", failureMessage)
+
+		r.syncProgressFromPod(ctx, logger, du, pod)
 
 		r.emitPodLogs(ctx, logger, pod)
 
@@ -1343,12 +1360,56 @@ func (r *KubeVirtDataUploadReconciler) handleInProgress(ctx context.Context, log
 		return ctrl.Result{}, nil
 
 	case corev1.PodPending, corev1.PodRunning:
+		r.syncProgressFromPod(ctx, logger, du, pod)
+
 		logger.V(1).Info("Datamover pod still running", "pod", pod.Name, "phase", pod.Status.Phase)
 		return ctrl.Result{RequeueAfter: RequeueAfterShort}, nil
 
 	default:
 		logger.Info("Datamover pod in unknown phase", "pod", pod.Name, "phase", pod.Status.Phase)
 		return ctrl.Result{RequeueAfter: RequeueAfterShort}, nil
+	}
+}
+
+// syncProgressFromPod reads progress annotations from the datamover pod and updates the DataUpload CR.
+func (r *KubeVirtDataUploadReconciler) syncProgressFromPod(ctx context.Context, logger logr.Logger, du *velerov2alpha1.DataUpload, pod *corev1.Pod) {
+	if pod.Annotations == nil {
+		return
+	}
+	totalStr := pod.Annotations[common.AnnotationProgressTotalBytes]
+	incStr := pod.Annotations[common.AnnotationProgressIncrementalBytes]
+	doneStr := pod.Annotations[common.AnnotationProgressBytesDone]
+
+	if totalStr != "" && doneStr != "" {
+		total, err := strconv.ParseInt(totalStr, 10, 64)
+		if err != nil {
+			logger.V(1).Info("Failed to parse total bytes", "value", totalStr, "error", err)
+		}
+		done, err := strconv.ParseInt(doneStr, 10, 64)
+		if err != nil {
+			logger.V(1).Info("Failed to parse bytes done", "value", doneStr, "error", err)
+		}
+
+		var inc int64
+		if incStr != "" {
+			inc, err = strconv.ParseInt(incStr, 10, 64)
+			if err != nil {
+				logger.V(1).Info("Failed to parse incremental bytes", "value", incStr, "error", err)
+			}
+		} else {
+			inc = total
+		}
+
+		incrementalChanged := du.Status.IncrementalBytes == nil || *du.Status.IncrementalBytes != inc
+		if du.Status.Progress.TotalBytes != total || du.Status.Progress.BytesDone != done || incrementalChanged {
+			patch := client.MergeFrom(du.DeepCopy())
+			du.Status.Progress.TotalBytes = total
+			du.Status.Progress.BytesDone = done
+			du.Status.IncrementalBytes = &inc
+			if err := r.Patch(ctx, du, patch); err != nil {
+				logger.Error(err, "Failed to patch DataUpload progress")
+			}
+		}
 	}
 }
 
@@ -1541,8 +1602,97 @@ func (r *KubeVirtDataUploadReconciler) getPodNamespace(du *velerov2alpha1.DataUp
 	return du.Namespace
 }
 
-// SetupWithManager sets up the controller with the Manager
+// indexValueTrue is the sentinel value field indexers return to mark a match.
+// Used as both the indexed value and the MatchingFields lookup key so the two
+// can't drift apart. A package-level const rather than a bare "true" literal
+// keeps goconst happy across the several indexer functions that share it.
+const indexValueTrue = "true"
+
+// IndexFieldDataUploadActivePhase is the field index key for DataUploads in
+// an active phase (Accepted, Prepared, InProgress) with DataMover == kubevirt.
+// Used by countHigherPriorityActiveDataUploads to pre-filter List results
+// instead of iterating all DataUploads in the namespace.
+const IndexFieldDataUploadActivePhase = "index.kubevirt.dataupload.activePhase"
+
+// IndexFieldDataUploadNonTerminalPhase is the field index key for DataUploads
+// in a non-terminal phase ("", New, Accepted, Prepared, InProgress) with
+// DataMover == kubevirt. Used by hasOlderActiveDUForVM to pre-filter List
+// results. This broader set intentionally catches DUs that haven't been
+// reconciled yet (empty phase / New).
+const IndexFieldDataUploadNonTerminalPhase = "index.kubevirt.dataupload.nonTerminalPhase"
+
+// dataUploadActivePhaseIndexFunc is the indexer callback for
+// IndexFieldDataUploadActivePhase. Extracted as a named function so
+// SetupWithManager and tests can reference it.
+func dataUploadActivePhaseIndexFunc(obj client.Object) []string {
+	du, ok := obj.(*velerov2alpha1.DataUpload)
+	if !ok {
+		return nil
+	}
+	if du.Spec.DataMover != common.DataMoverKubeVirt {
+		return nil
+	}
+	switch du.Status.Phase {
+	case velerov2alpha1.DataUploadPhaseAccepted,
+		velerov2alpha1.DataUploadPhasePrepared,
+		velerov2alpha1.DataUploadPhaseInProgress:
+		return []string{indexValueTrue}
+	default:
+		return nil
+	}
+}
+
+// registerDataUploadActivePhaseIndex registers a field indexer on DataUpload
+// that returns "true" when Spec.DataMover == kubevirt AND Status.Phase is one
+// of Accepted, Prepared, or InProgress. Called from SetupWithManager.
+func registerDataUploadActivePhaseIndex(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &velerov2alpha1.DataUpload{}, IndexFieldDataUploadActivePhase, dataUploadActivePhaseIndexFunc)
+}
+
+// dataUploadNonTerminalPhaseIndexFunc is the indexer callback for
+// IndexFieldDataUploadNonTerminalPhase. Extracted as a named function so
+// SetupWithManager and tests can reference it.
+func dataUploadNonTerminalPhaseIndexFunc(obj client.Object) []string {
+	du, ok := obj.(*velerov2alpha1.DataUpload)
+	if !ok {
+		return nil
+	}
+	if du.Spec.DataMover != common.DataMoverKubeVirt {
+		return nil
+	}
+	switch du.Status.Phase {
+	case "", velerov2alpha1.DataUploadPhaseNew,
+		velerov2alpha1.DataUploadPhaseAccepted,
+		velerov2alpha1.DataUploadPhasePrepared,
+		velerov2alpha1.DataUploadPhaseInProgress:
+		return []string{indexValueTrue}
+	default:
+		return nil
+	}
+}
+
+// registerDataUploadNonTerminalPhaseIndex registers a field indexer on
+// DataUpload that returns "true" when Spec.DataMover == kubevirt AND
+// Status.Phase is one of "", New, Accepted, Prepared, or InProgress. Called
+// from SetupWithManager.
+func registerDataUploadNonTerminalPhaseIndex(ctx context.Context, indexer client.FieldIndexer) error {
+	return indexer.IndexField(ctx, &velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc)
+}
+
+// SetupWithManager sets up the controller with the Manager.
+// IndexField registration is fail-fast: if the Velero CRDs are not installed,
+// the controller manager must not start, because the indexed List calls in
+// countHigherPriorityActiveDataUploads and hasOlderActiveDUForVM would fail.
 func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	ctx := context.Background()
+
+	if err := registerDataUploadActivePhaseIndex(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("failed to register DataUpload active-phase index: %w", err)
+	}
+	if err := registerDataUploadNonTerminalPhaseIndex(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("failed to register DataUpload non-terminal-phase index: %w", err)
+	}
+
 	maxConcurrent := r.MaxConcurrentReconciles
 	if maxConcurrent <= 0 {
 		maxConcurrent = DefaultMaxConcurrentReconciles
@@ -1596,15 +1746,13 @@ func (r *KubeVirtDataUploadReconciler) ensureTempPVC(ctx context.Context, logger
 
 	// Create new PVC
 	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: safeGenerateNamePrefix(fmt.Sprintf("kubevirt-backup-%s-", du.Name), 63),
-			Namespace:    namespace,
-			Labels: map[string]string{
-				common.LabelDataUploadUID: string(du.UID),
-			},
-			Annotations: map[string]string{
-				common.AnnotationDataUploadName: du.Name,
-			},
+		GenerateName: safeGenerateNamePrefix(fmt.Sprintf("kubevirt-backup-%s-", du.Name), 63),
+		Namespace:    namespace,
+		Labels: map[string]string{
+			common.LabelDataUploadUID: string(du.UID),
+		},
+		Annotations: map[string]string{
+			common.AnnotationDataUploadName: du.Name,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{
@@ -1817,17 +1965,15 @@ func (r *KubeVirtDataUploadReconciler) prepareVMBackupTracker(ctx context.Contex
 	// Create new VMBT
 	apiGroup := "kubevirt.io"
 	vmbt := &kubevirtbackupv1alpha1.VirtualMachineBackupTracker{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: safeGenerateNamePrefix(fmt.Sprintf("vmbt-%s-", vmName), 63),
-			Namespace:    vmNamespace,
-			Labels: map[string]string{
-				common.LabelVMNameHash:    common.HashForLabel(vmName),
-				common.LabelDataUploadUID: string(du.UID),
-			},
-			Annotations: map[string]string{
-				common.AnnotationDataUploadName: du.Name,
-				common.AnnotationVMName:         vmName,
-			},
+		GenerateName: safeGenerateNamePrefix(fmt.Sprintf("vmbt-%s-", vmName), 63),
+		Namespace:    vmNamespace,
+		Labels: map[string]string{
+			common.LabelVMNameHash:    common.HashForLabel(vmName),
+			common.LabelDataUploadUID: string(du.UID),
+		},
+		Annotations: map[string]string{
+			common.AnnotationDataUploadName: du.Name,
+			common.AnnotationVMName:         vmName,
 		},
 		Spec: kubevirtbackupv1alpha1.VirtualMachineBackupTrackerSpec{
 			Source: corev1.TypedLocalObjectReference{
@@ -2065,16 +2211,17 @@ func (r *KubeVirtDataUploadReconciler) hasOlderActiveDUForVM(ctx context.Context
 	}
 
 	duList := &velerov2alpha1.DataUploadList{}
-	if err := r.List(ctx, duList, client.InNamespace(du.Namespace)); err != nil {
+	listOpts := []client.ListOption{
+		client.InNamespace(du.Namespace),
+		client.MatchingFields{IndexFieldDataUploadNonTerminalPhase: indexValueTrue},
+	}
+	if err := r.List(ctx, duList, listOpts...); err != nil {
 		return false, "", fmt.Errorf("failed to list DataUploads: %w", err)
 	}
 
 	for i := range duList.Items {
 		other := &duList.Items[i]
 		if other.UID == du.UID {
-			continue
-		}
-		if other.Spec.DataMover != common.DataMoverKubeVirt {
 			continue
 		}
 
@@ -2088,16 +2235,6 @@ func (r *KubeVirtDataUploadReconciler) hasOlderActiveDUForVM(ctx context.Context
 			otherVMNs = other.Spec.SourceNamespace
 		}
 		if otherVMNs != vmNamespace {
-			continue
-		}
-
-		// Must be in an active (non-terminal) phase
-		switch other.Status.Phase {
-		case "", velerov2alpha1.DataUploadPhaseNew,
-			velerov2alpha1.DataUploadPhaseAccepted,
-			velerov2alpha1.DataUploadPhasePrepared,
-			velerov2alpha1.DataUploadPhaseInProgress:
-		default:
 			continue
 		}
 
@@ -2203,7 +2340,11 @@ func (r *KubeVirtDataUploadReconciler) checkConcurrentDataMoverLimit(ctx context
 // actually covers.
 func (r *KubeVirtDataUploadReconciler) countHigherPriorityActiveDataUploads(ctx context.Context, du *velerov2alpha1.DataUpload) (int, error) {
 	duList := &velerov2alpha1.DataUploadList{}
-	if err := r.List(ctx, duList, client.InNamespace(du.Namespace)); err != nil {
+	listOpts := []client.ListOption{
+		client.InNamespace(du.Namespace),
+		client.MatchingFields{IndexFieldDataUploadActivePhase: indexValueTrue},
+	}
+	if err := r.List(ctx, duList, listOpts...); err != nil {
 		return 0, fmt.Errorf("failed to list DataUploads: %w", err)
 	}
 
@@ -2211,16 +2352,6 @@ func (r *KubeVirtDataUploadReconciler) countHigherPriorityActiveDataUploads(ctx 
 	for i := range duList.Items {
 		other := &duList.Items[i]
 		if other.UID == du.UID {
-			continue
-		}
-		if other.Spec.DataMover != common.DataMoverKubeVirt {
-			continue
-		}
-		switch other.Status.Phase {
-		case velerov2alpha1.DataUploadPhaseAccepted,
-			velerov2alpha1.DataUploadPhasePrepared,
-			velerov2alpha1.DataUploadPhaseInProgress:
-		default:
 			continue
 		}
 		if outranksDataUpload(other, du) {
@@ -2254,6 +2385,7 @@ func (r *KubeVirtDataUploadReconciler) buildDatamoverPodConfig(
 	expectedBackupType string,
 	checkpointName string,
 	vmbtName string,
+	rawSize int64,
 ) (*DatamoverPodConfig, error) {
 	cfg, err := uploader.ExtractBSLConfig(bsl)
 	if err != nil {
@@ -2324,6 +2456,7 @@ func (r *KubeVirtDataUploadReconciler) buildDatamoverPodConfig(
 		VMBName:                        vmb.Name,
 		VMBTName:                       vmbtName,
 		SourcePVCName:                  "", // overridden by handlePrepared with the rebound PVC name
+		TotalBytes:                     rawSize,
 		Labels:                         make(map[string]string),
 	}, nil
 }
@@ -2362,4 +2495,58 @@ func (r *KubeVirtDataUploadReconciler) lookupCheckpointFromBSL(ctx context.Conte
 // findPodForDataUpload finds the unique datamover pod associated with a DataUpload.
 func (r *KubeVirtDataUploadReconciler) findPodForDataUpload(ctx context.Context, du *velerov2alpha1.DataUpload, namespace string) (*corev1.Pod, error) {
 	return findPodByUID(ctx, r.Client, r.APIReader, common.LabelDataUploadUID, string(du.UID), namespace)
+}
+
+// getRawBackupSize determines the raw capacity of the source PVCs without any overhead.
+func (r *KubeVirtDataUploadReconciler) getRawBackupSize(ctx context.Context, logger logr.Logger, du *velerov2alpha1.DataUpload, namespace string) int64 {
+	sourceNamespace := du.Spec.SourceNamespace
+	if sourceNamespace == "" {
+		sourceNamespace = namespace
+	}
+
+	vmRef, err := common.GetVMReference(du)
+	if err == nil {
+		vm := &kubevirtcorev1.VirtualMachine{}
+		if err := r.Get(ctx, types.NamespacedName{Name: vmRef.Name, Namespace: vmRef.Namespace}, vm); err == nil {
+			pvcNames := common.GetVolumesForVm(vm)
+			if len(pvcNames) > 0 {
+				totalCapacity := resource.Quantity{}
+				hasError := false
+				for _, pvcName := range pvcNames {
+					pvc := &corev1.PersistentVolumeClaim{}
+					if err := r.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: vmRef.Namespace}, pvc); err != nil {
+						logger.V(1).Info("Failed to get PVC for raw backup size calculation", "pvc", pvcName, "error", err)
+						hasError = true
+						break
+					}
+					if capacity, ok := pvc.Status.Capacity[corev1.ResourceStorage]; ok {
+						totalCapacity.Add(capacity)
+					} else if req, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+						totalCapacity.Add(req)
+					}
+				}
+				if hasError {
+					// Fall through to source PVC fallback rather than returning a partial sum
+				} else if !totalCapacity.IsZero() {
+					return totalCapacity.Value()
+				}
+			}
+		}
+	}
+
+	sourcePVCName := du.Spec.SourcePVC
+	if sourcePVCName != "" {
+		sourcePVC := &corev1.PersistentVolumeClaim{}
+		if err := r.Get(ctx, types.NamespacedName{Name: sourcePVCName, Namespace: sourceNamespace}, sourcePVC); err != nil {
+			logger.V(1).Info("Failed to get source PVC for raw backup size calculation", "pvc", sourcePVCName, "error", err)
+		} else {
+			if capacity, ok := sourcePVC.Status.Capacity[corev1.ResourceStorage]; ok {
+				return capacity.Value()
+			} else if req, ok := sourcePVC.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
+				return req.Value()
+			}
+		}
+	}
+
+	return 0
 }

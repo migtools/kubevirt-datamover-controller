@@ -19,7 +19,7 @@ package common
 import (
 	"fmt"
 
-	velerov2alpha1api "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
+	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
 	corev1 "k8s.io/api/core/v1"
 	kubevirtcorev1 "kubevirt.io/api/core/v1"
 )

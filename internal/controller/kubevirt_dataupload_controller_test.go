@@ -30,9 +30,9 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/common"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/uploader"
-	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -449,7 +449,9 @@ func TestReconcile_OperationTimeout(t *testing.T) {
 			Spec:   velerov2alpha1.DataUploadSpec{DataMover: common.DataMoverKubeVirt},
 			Status: velerov2alpha1.DataUploadStatus{Phase: velerov2alpha1.DataUploadPhaseAccepted},
 		}
-		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du).Build()
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du).
+			WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
+			Build()
 		r := &KubeVirtDataUploadReconciler{Client: fakeClient, Scheme: scheme, Log: logr.Discard(), OADPNamespace: "openshift-adp"}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: du.Name, Namespace: du.Namespace}}); err != nil {
@@ -1172,6 +1174,7 @@ func TestHandleAccepted(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -1269,6 +1272,7 @@ func TestHandleAccepted_RetriesVMBCreationAfterAnnotationPersisted(t *testing.T)
 	baseClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, tempPVC, vmbt).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	// Simulates KubeVirt's admission webhook rejecting a second active VMB for
@@ -1448,8 +1452,10 @@ func TestHandleAccepted_RefreshesVMBStatusFromLiveRead(t *testing.T) {
 		},
 	}
 
-	cachedClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du, tempPVC, vmbt, staleVMB).Build()
-	liveClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du, tempPVC, vmbt, liveVMB).Build()
+	cachedClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du, tempPVC, vmbt, staleVMB).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).Build()
+	liveClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du, tempPVC, vmbt, liveVMB).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).Build()
 
 	r := &KubeVirtDataUploadReconciler{
 		Client:        cachedClient,
@@ -1846,6 +1852,7 @@ func TestHandleAccepted_VMBStatusDetection(t *testing.T) {
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(objects...).
+				WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 				Build()
 
 			r := &KubeVirtDataUploadReconciler{
@@ -2145,6 +2152,7 @@ func TestHasOlderActiveDUForVM(t *testing.T) {
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(objs...).
+				WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 				Build()
 
 			r := &KubeVirtDataUploadReconciler{
@@ -2253,6 +2261,7 @@ func TestHasOlderActiveDUForVM_Staleness(t *testing.T) {
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(objs...).
+				WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 				Build()
 
 			r := &KubeVirtDataUploadReconciler{
@@ -2337,6 +2346,7 @@ func TestHandleAccepted_RequeuesWhenOlderDUActive(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du1, du2).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -2453,6 +2463,7 @@ func TestHandleAccepted_ProceedsWhenOlderDUCompleted(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du1, du2, bsl, tempPVC, vmbt1).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -2865,6 +2876,123 @@ func TestHandleInProgress_PodSucceeded(t *testing.T) {
 
 	if updatedDU.Status.Phase != velerov2alpha1.DataUploadPhaseCompleted {
 		t.Errorf("expected phase=%s, got phase=%s", velerov2alpha1.DataUploadPhaseCompleted, updatedDU.Status.Phase)
+	}
+}
+
+func TestHandleInProgressDataUpload_SyncsProgress(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = velerov2alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	du := &velerov2alpha1.DataUpload{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-du", Namespace: "openshift-adp", UID: types.UID("test-uid")},
+		Spec:       velerov2alpha1.DataUploadSpec{DataMover: common.DataMoverKubeVirt},
+		Status:     velerov2alpha1.DataUploadStatus{Phase: velerov2alpha1.DataUploadPhaseInProgress},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: common.DatamoverPodNamePrefix + du.Name, Namespace: "openshift-adp",
+			Labels: map[string]string{common.LabelDataUploadUID: string(du.UID)},
+			Annotations: map[string]string{
+				common.AnnotationProgressTotalBytes:       "2048",
+				common.AnnotationProgressIncrementalBytes: "512",
+				common.AnnotationProgressBytesDone:        "1024",
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du, pod).Build()
+	r := &KubeVirtDataUploadReconciler{Client: fakeClient, Scheme: scheme, Log: logr.Discard(), OADPNamespace: "openshift-adp"}
+
+	if _, err := r.handleInProgress(context.Background(), logr.Discard(), du); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var updated velerov2alpha1.DataUpload
+	_ = fakeClient.Get(context.Background(), types.NamespacedName{Name: du.Name, Namespace: du.Namespace}, &updated)
+	if updated.Status.Progress.TotalBytes != 2048 || updated.Status.IncrementalBytes == nil || *updated.Status.IncrementalBytes != 512 || updated.Status.Progress.BytesDone != 1024 {
+		t.Errorf("progress mismatch: got total=%d inc=%v done=%d", updated.Status.Progress.TotalBytes, updated.Status.IncrementalBytes, updated.Status.Progress.BytesDone)
+	}
+}
+
+// TestHandleInProgress_PodSucceeded_CleansUpVMBButPreservesVMBT verifies that
+// when a DataUpload completes successfully, the controller deletes the VMB
+// but preserves the VMBT on-cluster (issue #32 regression test).
+func TestHandleInProgress_PodSucceeded_CleansUpVMBButPreservesVMBT(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = velerov2alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+	_ = kubevirtbackupv1alpha1.AddToScheme(scheme)
+
+	vmNamespace := "test-ns"
+	du := &velerov2alpha1.DataUpload{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-du",
+			Namespace: "openshift-adp",
+			UID:       types.UID("test-uid-succeeded"),
+			Annotations: map[string]string{
+				common.AnnotationVMName:      "test-vm",
+				common.AnnotationVMNamespace: vmNamespace,
+			},
+		},
+		Spec: velerov2alpha1.DataUploadSpec{
+			DataMover: common.DataMoverKubeVirt,
+		},
+		Status: velerov2alpha1.DataUploadStatus{
+			Phase: velerov2alpha1.DataUploadPhaseInProgress,
+		},
+	}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      common.DatamoverPodNamePrefix + du.Name,
+			Namespace: "openshift-adp",
+			Labels: map[string]string{
+				common.LabelDataUploadUID: string(du.UID),
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodSucceeded,
+		},
+	}
+
+	vmb := &kubevirtbackupv1alpha1.VirtualMachineBackup{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vmb-test-du",
+			Namespace: vmNamespace,
+			Labels: map[string]string{
+				common.LabelDataUploadUID: string(du.UID),
+			},
+		},
+	}
+
+	vmbt := &kubevirtbackupv1alpha1.VirtualMachineBackupTracker{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vmbt-test-vm",
+			Namespace: vmNamespace,
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(du, pod, vmb, vmbt).
+		Build()
+
+	r := &KubeVirtDataUploadReconciler{
+		Client:        fakeClient,
+		Scheme:        scheme,
+		Log:           logr.Discard(),
+		OADPNamespace: "openshift-adp",
+	}
+
+	if _, err := r.handleInProgress(context.Background(), logr.Discard(), du); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: vmb.Name, Namespace: vmNamespace}, &kubevirtbackupv1alpha1.VirtualMachineBackup{}); !errors.IsNotFound(err) {
+		t.Errorf("expected VMB to be deleted on successful completion, got err=%v", err)
+	}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: vmbt.Name, Namespace: vmNamespace}, &kubevirtbackupv1alpha1.VirtualMachineBackupTracker{}); err != nil {
+		t.Errorf("expected VMBT to be preserved on successful completion, got err=%v", err)
 	}
 }
 
@@ -3797,6 +3925,7 @@ func TestBuildDatamoverPodConfig(t *testing.T) {
 				DatamoverImage: tt.datamoverImage,
 			}
 
+			qty := resource.MustParse("10Gi")
 			config, err := r.buildDatamoverPodConfig(
 				tt.du,
 				tt.bsl,
@@ -3806,6 +3935,7 @@ func TestBuildDatamoverPodConfig(t *testing.T) {
 				tt.expectedBackupType,
 				tt.checkpointName,
 				tt.vmbtName,
+				qty.Value(),
 			)
 
 			if tt.expectError {
@@ -4172,7 +4302,8 @@ func TestHandlePrepared(t *testing.T) {
 				}
 			}
 
-			fakeClient := builder.Build()
+			fakeClient := builder.
+				WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadActivePhase, dataUploadActivePhaseIndexFunc).Build()
 
 			r := &KubeVirtDataUploadReconciler{
 				Client:         fakeClient,
@@ -4322,7 +4453,9 @@ func TestCountHigherPriorityActiveDataUploads(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			objs := append([]client.Object{self}, tt.otherDUs...)
-			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+				WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadActivePhase, dataUploadActivePhaseIndexFunc).
+				Build()
 			r := &KubeVirtDataUploadReconciler{Client: fakeClient, Scheme: scheme, Log: logr.Discard()}
 
 			count, err := r.countHigherPriorityActiveDataUploads(context.Background(), self)
@@ -4441,7 +4574,8 @@ func TestHandlePreparedDataUpload_ConcurrencyLimit(t *testing.T) {
 
 	t.Run("proceeds when under the limit", func(t *testing.T) {
 		du, objs := newFixtureWithOthers(2)
-		builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du)
+		builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du).
+			WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadActivePhase, dataUploadActivePhaseIndexFunc)
 		for _, obj := range objs {
 			builder = builder.WithRuntimeObjects(obj)
 		}
@@ -4465,7 +4599,8 @@ func TestHandlePreparedDataUpload_ConcurrencyLimit(t *testing.T) {
 
 	t.Run("requeues without creating a pod when at the limit", func(t *testing.T) {
 		du, objs := newFixtureWithOthers(3)
-		builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du)
+		builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du).
+			WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadActivePhase, dataUploadActivePhaseIndexFunc)
 		for _, obj := range objs {
 			builder = builder.WithRuntimeObjects(obj)
 		}
@@ -4510,7 +4645,8 @@ func TestHandlePreparedDataUpload_ConcurrencyLimit(t *testing.T) {
 
 	t.Run("unlimited (MaxConcurrentDataMovers=0) always proceeds", func(t *testing.T) {
 		du, objs := newFixtureWithOthers(50)
-		builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du)
+		builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du).
+			WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadActivePhase, dataUploadActivePhaseIndexFunc)
 		for _, obj := range objs {
 			builder = builder.WithRuntimeObjects(obj)
 		}
@@ -4630,7 +4766,9 @@ func TestHandlePreparedDataUpload_ConcurrentDeadlockRegression(t *testing.T) {
 		objs = append(objs, du, vmb, reboundPVC)
 	}
 
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadActivePhase, dataUploadActivePhaseIndexFunc).
+		Build()
 	r := &KubeVirtDataUploadReconciler{
 		Client: fakeClient, Scheme: scheme, Log: logr.Discard(), OADPNamespace: oadpNS,
 		APIReader:      withVMBIncludedVolumeTypes(fakeClient, "Full"),
@@ -4933,6 +5071,7 @@ func TestHandleAccepted_WithBSLCheckpointLookup(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, bsl, pvc, vmbt, vmb).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -5066,6 +5205,7 @@ func TestHandleAccepted_NoBSLConfigured(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, pvc, vmbt, vmb).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -5135,6 +5275,7 @@ func TestHandleAccepted_BSLNotFound_FailsDataUpload(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -5233,6 +5374,7 @@ func TestHandleAccepted_BSLUnavailable_FailsDataUpload(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, bsl).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -5318,6 +5460,7 @@ func TestHandleAccepted_BSLNotAccessible_FailsDataUpload(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -5387,7 +5530,8 @@ func TestHandleAccepted_BSLTransientError_RequeuesWithoutFailing(t *testing.T) {
 		Status: velerov2alpha1.DataUploadStatus{Phase: velerov2alpha1.DataUploadPhaseAccepted},
 	}
 
-	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du).Build()
+	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(du).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).Build()
 	transientErr := fmt.Errorf("simulated transient API error")
 	interceptedClient := interceptor.NewClient(baseClient, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -5622,6 +5766,7 @@ func TestHandleAccepted_HappyPath_IncrementalBackup(t *testing.T) {
 		WithScheme(scheme).
 		WithObjects(du, bsl, credSecret, pvc, vmbt, vmb).
 		WithStatusSubresource(&kubevirtbackupv1alpha1.VirtualMachineBackupTracker{}).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	// Create a mock object store with an existing checkpoint index
@@ -5799,6 +5944,7 @@ func TestHandleAccepted_StaleCheckpointForcesFullBackup(t *testing.T) {
 		WithScheme(scheme).
 		WithObjects(du, bsl, credSecret, pvc, vmbt).
 		WithStatusSubresource(&kubevirtbackupv1alpha1.VirtualMachineBackupTracker{}).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	// Mock object store with NO index.json (simulates deleted S3 data)
@@ -5964,6 +6110,7 @@ func TestHandleAccepted_ExpectedBackupTypePatchSurvivesConcurrentWrite(t *testin
 		WithScheme(scheme).
 		WithObjects(du, bsl, credSecret, pvc, vmbt).
 		WithStatusSubresource(&kubevirtbackupv1alpha1.VirtualMachineBackupTracker{}).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	mockStore := uploader.NewMockObjectStore("test-bucket", "velero-kubevirt-datamover")
@@ -6136,6 +6283,7 @@ func TestHandleAccepted_SkipsBSLValidationWhenAnnotated(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, pvc, vmbt, vmb, bsl).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	// ObjectStoreFactory should NOT be called - BSL validation is skipped
@@ -6810,6 +6958,7 @@ func TestHandleAccepted_VMBConflictRequeuesGracefully(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, pvc, vmbt, bsl).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -6982,6 +7131,7 @@ func TestHandleAccepted_BSLAnnotationNotSetOnTransientFailure(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, bsl, pvc, vmbt, vmb).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -7115,6 +7265,7 @@ func TestHandleAccepted_ForceFullBackupAnnotation(t *testing.T) {
 		WithScheme(scheme).
 		WithObjects(du, pvc, vmbt, bsl).
 		WithStatusSubresource(&kubevirtbackupv1alpha1.VirtualMachineBackupTracker{}).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	objectStoreFactoryCalled := false
@@ -7224,6 +7375,7 @@ func TestHandleAccepted_ForceFullBackupWithNoExistingCheckpoint(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, pvc, vmbt).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -7321,6 +7473,7 @@ func TestHandleAccepted_NoForceFullBackupByDefault(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(du, pvc, vmbt).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	r := &KubeVirtDataUploadReconciler{
@@ -7510,6 +7663,7 @@ func TestHandleAccepted_QuiesceDecision(t *testing.T) {
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(objs...).
+				WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 				Build()
 
 			r := &KubeVirtDataUploadReconciler{
@@ -7649,6 +7803,7 @@ func TestHandleAccepted_StaleCheckpointSetsForceFullOnVMB(t *testing.T) {
 		WithScheme(scheme).
 		WithObjects(du, bsl, credSecret, pvc, vmbt).
 		WithStatusSubresource(&kubevirtbackupv1alpha1.VirtualMachineBackupTracker{}).
+		WithIndex(&velerov2alpha1.DataUpload{}, IndexFieldDataUploadNonTerminalPhase, dataUploadNonTerminalPhaseIndexFunc).
 		Build()
 
 	// Mock object store with NO index.json (simulates deleted S3 data)
@@ -9970,4 +10125,140 @@ func (v *vmbIncludedVolumesReader) Get(ctx context.Context, key client.ObjectKey
 		return unstructured.SetNestedSlice(u.Object, volumes, "status", "includedVolumes")
 	}
 	return v.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestGetRawBackupSize(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = velerov2alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+	_ = kubevirtcorev1.AddToScheme(scheme)
+
+	tests := []struct {
+		name      string
+		du        *velerov2alpha1.DataUpload
+		objects   []client.Object
+		wantBytes int64
+	}{
+		{
+			name: "multi-PVC sum",
+			du: &velerov2alpha1.DataUpload{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-du",
+					Namespace: "openshift-adp",
+					Annotations: map[string]string{
+						common.AnnotationVMName:      "test-vm",
+						common.AnnotationVMNamespace: "test-ns",
+					},
+				},
+			},
+			objects: []client.Object{
+				&kubevirtcorev1.VirtualMachine{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-vm", Namespace: "test-ns"},
+					Spec: kubevirtcorev1.VirtualMachineSpec{
+						Template: &kubevirtcorev1.VirtualMachineInstanceTemplateSpec{
+							Spec: kubevirtcorev1.VirtualMachineInstanceSpec{
+								Volumes: []kubevirtcorev1.Volume{
+									{
+										Name: "vol1",
+										VolumeSource: kubevirtcorev1.VolumeSource{
+											PersistentVolumeClaim: &kubevirtcorev1.PersistentVolumeClaimVolumeSource{
+												PersistentVolumeClaimVolumeSource: corev1.PersistentVolumeClaimVolumeSource{
+													ClaimName: "pvc1",
+												},
+											},
+										},
+									},
+									{
+										Name: "vol2",
+										VolumeSource: kubevirtcorev1.VolumeSource{
+											PersistentVolumeClaim: &kubevirtcorev1.PersistentVolumeClaimVolumeSource{
+												PersistentVolumeClaimVolumeSource: corev1.PersistentVolumeClaimVolumeSource{
+													ClaimName: "pvc2",
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: "pvc1", Namespace: "test-ns"},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Capacity: corev1.ResourceList{
+							corev1.ResourceStorage: resource.MustParse("10Gi"),
+						},
+					},
+				},
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: "pvc2", Namespace: "test-ns"},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Capacity: corev1.ResourceList{
+							corev1.ResourceStorage: resource.MustParse("20Gi"),
+						},
+					},
+				},
+			},
+			wantBytes: 30 * 1024 * 1024 * 1024,
+		},
+		{
+			name: "not-found path falls back to source PVC",
+			du: &velerov2alpha1.DataUpload{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-du",
+					Namespace: "openshift-adp",
+					Annotations: map[string]string{
+						common.AnnotationVMName:      "test-vm",
+						common.AnnotationVMNamespace: "test-ns",
+					},
+				},
+				Spec: velerov2alpha1.DataUploadSpec{
+					SourcePVC:       "source-pvc",
+					SourceNamespace: "test-ns",
+				},
+			},
+			objects: []client.Object{
+				&kubevirtcorev1.VirtualMachine{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-vm", Namespace: "test-ns"},
+					Spec: kubevirtcorev1.VirtualMachineSpec{
+						Template: &kubevirtcorev1.VirtualMachineInstanceTemplateSpec{
+							Spec: kubevirtcorev1.VirtualMachineInstanceSpec{
+								Volumes: []kubevirtcorev1.Volume{
+									{
+										Name: "vol1",
+										VolumeSource: kubevirtcorev1.VolumeSource{
+											PersistentVolumeClaim: &kubevirtcorev1.PersistentVolumeClaimVolumeSource{
+												PersistentVolumeClaimVolumeSource: corev1.PersistentVolumeClaimVolumeSource{
+													ClaimName: "missing-pvc",
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: "source-pvc", Namespace: "test-ns"},
+					Status: corev1.PersistentVolumeClaimStatus{
+						Capacity: corev1.ResourceList{
+							corev1.ResourceStorage: resource.MustParse("15Gi"),
+						},
+					},
+				},
+			},
+			wantBytes: 15 * 1024 * 1024 * 1024,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build()
+			r := &KubeVirtDataUploadReconciler{Client: fakeClient, Scheme: scheme, Log: logr.Discard()}
+			if got := r.getRawBackupSize(context.Background(), logr.Discard(), tt.du, "test-ns"); got != tt.wantBytes {
+				t.Errorf("getRawBackupSize() = %d, want %d", got, tt.wantBytes)
+			}
+		})
+	}
 }
