@@ -27,9 +27,9 @@ import (
 	"github.com/migtools/kubevirt-datamover-controller/pkg/common"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/downloader"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/uploader"
-	velerov1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v1"
-	velerov2alpha1 "github.com/vmware-tanzu/velero/pkg/apis/velero/v2alpha1"
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
+	velerov2alpha1 "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -1225,13 +1225,11 @@ func (r *KubeVirtDataDownloadReconciler) ensureScratchPVCWithRole(
 
 	podNamespace := r.getPodNamespace(dd)
 	pvc := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			GenerateName: safeGenerateNamePrefix(generateNamePrefix, 63),
-			Namespace:    podNamespace,
-			Labels:       pvcLabels,
-			Annotations: map[string]string{
-				common.AnnotationDataDownloadName: dd.Name,
-			},
+		GenerateName: safeGenerateNamePrefix(generateNamePrefix, 63),
+		Namespace:    podNamespace,
+		Labels:       pvcLabels,
+		Annotations: map[string]string{
+			common.AnnotationDataDownloadName: dd.Name,
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: accessModes,
