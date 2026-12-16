@@ -126,7 +126,7 @@ func TestDataDownloadReconcile(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.dataDownload).Build()
-			r := &KubeVirtDataDownloadReconciler{Client: fakeClient, Scheme: scheme, Log: logr.Discard()}
+			r := &KubeVirtDataDownloadReconciler{Client: fakeClient, Scheme: scheme, Log: logr.Discard(), OADPNamespace: "openshift-adp"}
 
 			result, err := r.Reconcile(context.Background(), ctrl.Request{
 				NamespacedName: types.NamespacedName{Name: tt.dataDownload.Name, Namespace: tt.dataDownload.Namespace},
@@ -4732,7 +4732,7 @@ func TestRestoreVMRunStateIfAllSiblingsCompleted(t *testing.T) {
 			Spec: kubevirtcorev1.VirtualMachineSpec{RunStrategy: new(kubevirtcorev1.RunStrategyHalted)},
 		}
 		fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dd, vm).Build()
-		r := &KubeVirtDataDownloadReconciler{Client: fakeClient, Scheme: scheme, Log: logr.Discard()}
+		r := &KubeVirtDataDownloadReconciler{Client: fakeClient, Scheme: scheme, Log: logr.Discard(), OADPNamespace: oadpNS}
 
 		if _, err := r.Reconcile(context.Background(), ctrl.Request{
 			NamespacedName: types.NamespacedName{Name: dd.Name, Namespace: dd.Namespace},

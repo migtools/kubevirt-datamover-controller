@@ -161,6 +161,15 @@ type KubeVirtDataDownloadReconciler struct {
 func (r *KubeVirtDataDownloadReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
+	// Only DataDownloads in the OADP namespace are trusted. The manager cache
+	// and the watch predicate already filter on this; checking again here keeps
+	// the reconciler safe if either is ever changed.
+	if !common.IsOADPNamespace(req.Namespace, r.OADPNamespace) {
+		logger.V(1).Info("Ignoring DataDownload outside the OADP namespace",
+			"dataDownload", req.NamespacedName, "oadpNamespace", r.OADPNamespace)
+		return ctrl.Result{}, nil
+	}
+
 	dataDownload := &velerov2alpha1.DataDownload{}
 	if err := r.Get(ctx, req.NamespacedName, dataDownload); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -2381,14 +2390,15 @@ func (r *KubeVirtDataDownloadReconciler) SetupWithManager(mgr ctrl.Manager) erro
 }
 
 // filterKubeVirtDataMoverDownload returns a predicate that filters for DataDownloads
-// where Spec.DataMover is "kubevirt"
+// in the OADP namespace where Spec.DataMover is "kubevirt"
 func (r *KubeVirtDataDownloadReconciler) filterKubeVirtDataMoverDownload() predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		dd, ok := obj.(*velerov2alpha1.DataDownload)
 		if !ok {
 			return false
 		}
-		return dd.Spec.DataMover == common.DataMoverKubeVirt
+		return dd.Spec.DataMover == common.DataMoverKubeVirt &&
+			common.IsOADPNamespace(dd.Namespace, r.OADPNamespace)
 	})
 }
 
