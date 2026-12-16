@@ -74,12 +74,12 @@ var _ = Describe("Manager", Ordered, func() {
 
 		By("installing Velero CRDs from Go module cache")
 		// Download the velero module to ensure it's in the cache
-		cmd = exec.Command("go", "mod", "download", "github.com/vmware-tanzu/velero")
+		cmd = exec.Command("go", "mod", "download", "github.com/velero-io/velero")
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to download velero module")
 
 		// Find the module directory (replace directive handles openshift/velero redirection)
-		cmd = exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/vmware-tanzu/velero")
+		cmd = exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/velero-io/velero")
 		veleroDir, err := utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to locate velero module directory")
 		veleroModDir := strings.TrimSpace(veleroDir)
