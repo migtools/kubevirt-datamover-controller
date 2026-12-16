@@ -23,7 +23,7 @@ import (
 	"slices"
 	"strings"
 
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 	"golang.org/x/sync/errgroup"
 )
 

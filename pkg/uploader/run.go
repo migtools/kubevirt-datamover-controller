@@ -28,7 +28,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/common"
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"

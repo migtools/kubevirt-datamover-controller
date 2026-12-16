@@ -41,7 +41,7 @@ import (
 	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
-	velero "github.com/vmware-tanzu/velero/pkg/plugin/velero"
+	velero "github.com/velero-io/velero/pkg/plugin/velero"
 )
 
 // Compile-time check that S3ObjectStore implements velero.ObjectStore
@@ -292,13 +292,11 @@ func (s *S3ObjectStore) ObjectExists(bucket, key string) (bool, error) {
 	_, err := s.client.HeadObject(context.Background(), input)
 	if err != nil {
 		// Check if it's a not found error using AWS SDK error types
-		var notFound *s3types.NotFound
-		if errors.As(err, &notFound) {
+		if _, ok := errors.AsType[*s3types.NotFound](err); ok {
 			return false, nil
 		}
 		// Also check for NoSuchKey which can be returned for missing objects
-		var noSuchKey *s3types.NoSuchKey
-		if errors.As(err, &noSuchKey) {
+		if _, ok := errors.AsType[*s3types.NoSuchKey](err); ok {
 			return false, nil
 		}
 		return false, fmt.Errorf("failed to check object existence %s: %w", key, err)
