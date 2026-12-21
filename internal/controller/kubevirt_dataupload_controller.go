@@ -1134,7 +1134,7 @@ func (r *KubeVirtDataUploadReconciler) handlePrepared(ctx context.Context, logge
 
 	// Checked before any of the lookups below (BSL, VMB, PV rebind) since none
 	// of that is needed while gated -- a deferred DataUpload would otherwise
-	// redo it every 30s for no reason.
+	// redo it on every gated requeue for no reason.
 	if gated, result, err := r.checkConcurrentDataMoverLimit(ctx, logger, du); err != nil {
 		return ctrl.Result{}, err
 	} else if gated {

@@ -289,7 +289,7 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
+		Scheme: scheme,
 		// Only cache DataUploads, DataDownloads and Pods from the OADP
 		// namespace. Velero creates the CRs only there, and the datamover
 		// pods run there; copies elsewhere are user-created and must never

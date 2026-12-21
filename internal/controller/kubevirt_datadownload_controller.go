@@ -1396,7 +1396,7 @@ func (r *KubeVirtDataDownloadReconciler) handlePrepared(ctx context.Context, log
 
 	// Checked before any of the lookups below (VM ref, BSL, scratch/work/output
 	// PVCs) since none of that is needed while gated -- a deferred DataDownload
-	// would otherwise redo it every 30s for no reason.
+	// would otherwise redo it on every gated requeue for no reason.
 	if gated, result, err := r.checkConcurrentDataMoverLimit(ctx, logger, dd); err != nil {
 		return ctrl.Result{}, err
 	} else if gated {

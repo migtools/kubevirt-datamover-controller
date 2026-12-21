@@ -150,8 +150,9 @@ This is where most of the work happens:
    value of `0` disables this limit. This gates pod creation before any further work happens.
    Slots go in a fixed order: by `CreationTimestamp`, with UID breaking exact ties. A CR
    proceeds only while the number of earlier-ranked CRs in its namespace that are in
-   `Accepted`, `Prepared` or `InProgress` is below the limit. A CR over the limit is requeued
-   every 30s and is not written to while it waits.
+   `Accepted`, `Prepared` or `InProgress` is below the limit. A CR over the limit is
+   re-enqueued the moment a peer frees a slot (event-driven watch), with a 2-minute
+   safety-net poll, and is not written to while it waits.
 2. **Rebind the PV** holding the temp backup PVC from the VM's namespace into the OADP
    namespace (`rebindPVToNamespace` in `pv_rebind.go`). This is needed because the datamover
    pod has to access both the backed-up data and the BSL credentials/config at the same time,
@@ -315,7 +316,8 @@ stateDiagram-v2
   re-listed after a controller restart are queued at low priority, and CRs that requeue
   themselves can keep them from being processed indefinitely. With FIFO, items queued later
   cannot overtake a queued CR, so it is processed once the items ahead of it are done.
-- **Scoped cache**: Pods are cached only in `--oadp-namespace`, where the datamover pods run.
+- **Scoped cache**: Pods are cached only in `--oadp-namespace`, where the datamover pods run,
+  and DataUploads/DataDownloads are cached only there too, where Velero creates them.
   Secrets are not cached; the BSL credential lookup reads them directly from the API server.
   managedFields are stripped from cached objects. This keeps controller memory from growing
   with the number of Pods and Secrets in the cluster.
