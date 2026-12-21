@@ -45,7 +45,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -86,12 +85,13 @@ const (
 	// in-memory filtering.
 	IndexFieldDataUploadPreparedPhase = "index.kubevirt.dataupload.preparedPhase"
 
-	// AnnotationGatedSince records the wall-clock time at which a DataUpload or
-	// DataDownload first entered the gated state (waiting for a concurrency
-	// slot). Used by checkConcurrentDataMoverLimit to credit only the actual
-	// gated time to AcceptedTimestamp (preserving pre-gate Accepted→Prepared
-	// phase duration) rather than resetting it to time.Now() on every gated
-	// reconcile. Cleared when the gate opens (slot acquired).
+	// AnnotationGatedSince is a legacy annotation written by controller
+	// versions that credited gated wait time to AcceptedTimestamp while a
+	// DataUpload or DataDownload waited for a concurrency slot. The gate no
+	// longer writes the CR while gated (any write would re-enqueue it
+	// immediately and hot-loop), so this is no longer set; it is still
+	// cleared when the gate opens, in case a CR carries a stale value from
+	// an older controller version.
 	AnnotationGatedSince = "kubevirt-datamover.oadp.openshift.io/gated-since"
 
 	// k8sGenerateNameRandomLen is the number of random characters K8s appends to GenerateName
@@ -1134,7 +1134,7 @@ func (r *KubeVirtDataUploadReconciler) handlePrepared(ctx context.Context, logge
 
 	// Checked before any of the lookups below (BSL, VMB, PV rebind) since none
 	// of that is needed while gated -- a deferred DataUpload would otherwise
-	// redo it every 30s for no reason.
+	// redo it on every gated requeue for no reason.
 	if gated, result, err := r.checkConcurrentDataMoverLimit(ctx, logger, du); err != nil {
 		return ctrl.Result{}, err
 	} else if gated {
@@ -1771,11 +1771,6 @@ func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		return fmt.Errorf("failed to register DataUpload prepared-phase index: %w", err)
 	}
 
-	maxConcurrent := r.MaxConcurrentReconciles
-	if maxConcurrent <= 0 {
-		maxConcurrent = DefaultMaxConcurrentReconciles
-	}
-
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&velerov2alpha1.DataUpload{}).
 		Watches(&velerov2alpha1.DataUpload{},
@@ -1783,9 +1778,7 @@ func (r *KubeVirtDataUploadReconciler) SetupWithManager(mgr ctrl.Manager) error 
 			builder.WithPredicates(r.slotFreedPredicate()),
 		).
 		WithEventFilter(r.filterKubeVirtDataMover()).
-		WithOptions(controller.Options{
-			MaxConcurrentReconciles: maxConcurrent,
-		}).
+		WithOptions(dataMoverControllerOptions(r.MaxConcurrentReconciles)).
 		Named("kubevirt-dataupload").
 		Complete(r)
 }
@@ -2475,62 +2468,24 @@ func (r *KubeVirtDataUploadReconciler) checkConcurrentDataMoverLimit(ctx context
 
 	logger.Info("Deferring datamover pod creation, at concurrent data mover limit",
 		"higherPriorityCount", higherPriorityCount, "limit", r.MaxConcurrentDataMovers)
-	// Waiting for a concurrent-data-mover slot is intentional throttling, not a
-	// stalled operation -- advance AcceptedTimestamp by exactly the wall-clock
-	// time this DU spent gated so this deferral doesn't consume the DataUpload's
-	// Spec.OperationTimeout budget (checked unconditionally on every reconcile
-	// in Reconcile, before dispatch reaches handlePrepared). Pre-gate time
-	// (Accepted→Prepared) is preserved by crediting only gated time, not
-	// resetting AcceptedTimestamp to now. A genuinely stuck higher-priority
-	// peer still ages out normally (its own AcceptedTimestamp is untouched by
-	// this), freeing this DU's slot once that peer times out or completes --
-	// so this can't cause indefinite starvation, only push the deadline out
-	// for as long as this DU is legitimately waiting its turn.
-	if du.Status.AcceptedTimestamp != nil {
-		// Re-fetch immediately before writing: this path runs every
-		// RequeueAfterGated for as long as du stays gated -- potentially many
-		// times over a long queue wait -- far more often than any other write
-		// in this reconciler, so it's the one most likely to collide with a
-		// concurrent external update (e.g. an annotation patch) and hit a
-		// resource-version conflict. A Get failure here only costs this one
-		// cycle's timeout-budget exemption, not the gating decision itself, so
-		// it's logged and skipped rather than propagated as a reconcile error.
-		latest := du.DeepCopy()
-		if getErr := r.Get(ctx, client.ObjectKeyFromObject(du), latest); getErr != nil {
-			logger.Error(getErr, "Failed to re-fetch DataUpload before advancing AcceptedTimestamp, skipping this cycle's advance")
-		} else if latest.Status.AcceptedTimestamp != nil {
-			now := time.Now()
-			if latest.Annotations == nil {
-				latest.Annotations = make(map[string]string)
-			}
-			gatedSinceStr, hasGatedSince := latest.Annotations[AnnotationGatedSince]
-			if !hasGatedSince {
-				// First gated pass: record when gating started. AcceptedTimestamp
-				// is NOT advanced yet -- the first interval's elapsed time will
-				// be credited on the next gated reconcile.
-				latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
-				logger.Info("First gated pass, recording gated-since timestamp")
-			} else {
-				// Subsequent gated pass: credit only the elapsed gated time.
-				gatedSince, parseErr := time.Parse(time.RFC3339, gatedSinceStr)
-				if parseErr != nil {
-					logger.Error(parseErr, "Failed to parse gated-since annotation, resetting")
-					latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
-				} else {
-					elapsed := now.Sub(gatedSince)
-					advanced := metav1.NewTime(latest.Status.AcceptedTimestamp.Add(elapsed))
-					latest.Status.AcceptedTimestamp = &advanced
-					latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
-					logger.Info("Advancing AcceptedTimestamp by gated elapsed time",
-						"elapsed", elapsed.Round(time.Millisecond))
-				}
-			}
-			if err := r.Update(ctx, latest); err != nil {
-				return false, ctrl.Result{}, fmt.Errorf("failed to advance AcceptedTimestamp while gated: %w", err)
-			}
-			*du = *latest
-		}
-	}
+	// The gate must not write du. Any write bumps resourceVersion, and the
+	// For() watch passes every Update event through (its predicate only checks
+	// Spec.DataMover and the namespace), so the write would re-enqueue du
+	// immediately and bypass RequeueAfterGated: a gated DU would re-reconcile
+	// several times per second for as long as it waits, and those
+	// self-triggered events can starve every other DataUpload of workers. A
+	// generation predicate wouldn't help either: without a status subresource,
+	// status writes bump generation too.
+	//
+	// Time spent gated therefore counts toward Spec.OperationTimeout. The plugin
+	// sets that from the backup's ItemOperationTimeout (capped at 24h), which
+	// Velero enforces from operation creation regardless of gating; once it
+	// expires Velero fails the operation, so exempting gated time here would
+	// only keep this DU running after its operation has already failed. A
+	// genuinely stuck higher-priority peer still ages out on its own deadline,
+	// freeing this DU's slot. No write is needed for progress while gated: the
+	// slot-freed Watch re-enqueues gated DUs when a peer frees a slot, and
+	// RequeueAfterGated below is only the missed-event safety net.
 	return true, ctrl.Result{RequeueAfter: RequeueAfterGated}, nil
 }
 
@@ -2553,14 +2508,11 @@ func (r *KubeVirtDataUploadReconciler) checkConcurrentDataMoverLimit(ctx context
 // MaxConcurrentDataMovers-ranked siblings ever see a higher-priority count
 // below the limit and proceed. As earlier-ranked ones complete (leaving the
 // active set), later-ranked siblings' count drops and they get their turn.
-// Ranking deliberately does NOT use Status.AcceptedTimestamp:
-// checkConcurrentDataMoverLimit's gate-defer path advances that field
-// forward to exempt legitimate queue-wait time from Spec.OperationTimeout,
-// and CreationTimestamp staying untouched by that is what keeps ranking a
-// fixed, fair order instead of one a deferred DU could perturb by
-// continuing to wait. New (pre-provisioning) is excluded from the count,
-// same as the phase set the full resource window (backup PVC, mover pod)
-// actually covers.
+// Ranking uses CreationTimestamp rather than Status.AcceptedTimestamp:
+// CreationTimestamp is immutable, so the order stays fixed for the life of
+// the sibling set and no DU can perturb it by continuing to wait. New
+// (pre-provisioning) is excluded from the count, same as the phase set the
+// full resource window (backup PVC, mover pod) actually covers.
 func (r *KubeVirtDataUploadReconciler) countHigherPriorityActiveDataUploads(ctx context.Context, du *velerov2alpha1.DataUpload) (int, error) {
 	duList := &velerov2alpha1.DataUploadList{}
 	listOpts := []client.ListOption{

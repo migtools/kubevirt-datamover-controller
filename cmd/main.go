@@ -40,7 +40,6 @@ import (
 	kubevirtbackupv1alpha1 "kubevirt.io/api/backup/v1alpha1"
 	kubevirtcorev1 "kubevirt.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -290,27 +289,21 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		Scheme:                 scheme,
+		Scheme: scheme,
+		// Only cache DataUploads, DataDownloads and Pods from the OADP
+		// namespace. Velero creates the CRs only there, and the datamover
+		// pods run there; copies elsewhere are user-created and must never
+		// reach the reconcilers. Other types (VMs, PVCs, VMBs) stay
+		// cluster-wide because the controller works with them in VM
+		// namespaces. Secrets are not cached at all -- see
+		// controller.ManagerClientCacheOptions below.
+		Cache:                  controller.ManagerCacheOptions(oadpNamespace),
+		Client:                 client.Options{Cache: controller.ManagerClientCacheOptions()},
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "987b98ca.openshift.io",
-		// Only cache DataUploads and DataDownloads from the OADP namespace.
-		// Velero creates them only there; copies in other namespaces are
-		// user-created and must never reach the reconcilers. Other types
-		// (VMs, PVCs, VMBs, Pods) stay cluster-wide because the controller
-		// works with them in VM namespaces.
-		Cache: cache.Options{
-			ByObject: map[client.Object]cache.ByObject{
-				&velerov2alpha1api.DataUpload{}: {
-					Namespaces: map[string]cache.Config{oadpNamespace: {}},
-				},
-				&velerov2alpha1api.DataDownload{}: {
-					Namespaces: map[string]cache.Config{oadpNamespace: {}},
-				},
-			},
-		},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly

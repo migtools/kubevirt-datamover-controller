@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/migtools/kubevirt-datamover-controller/pkg/common"
@@ -44,7 +43,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -1398,7 +1396,7 @@ func (r *KubeVirtDataDownloadReconciler) handlePrepared(ctx context.Context, log
 
 	// Checked before any of the lookups below (VM ref, BSL, scratch/work/output
 	// PVCs) since none of that is needed while gated -- a deferred DataDownload
-	// would otherwise redo it every 30s for no reason.
+	// would otherwise redo it on every gated requeue for no reason.
 	if gated, result, err := r.checkConcurrentDataMoverLimit(ctx, logger, dd); err != nil {
 		return ctrl.Result{}, err
 	} else if gated {
@@ -2138,62 +2136,24 @@ func (r *KubeVirtDataDownloadReconciler) checkConcurrentDataMoverLimit(ctx conte
 
 	logger.Info("Deferring downloader pod creation, at concurrent data mover limit",
 		"higherPriorityCount", higherPriorityCount, "limit", r.MaxConcurrentDataMovers)
-	// Waiting for a concurrent-data-mover slot is intentional throttling, not a
-	// stalled operation -- advance AcceptedTimestamp by exactly the wall-clock
-	// time this DD spent gated so this deferral doesn't consume the DataDownload's
-	// Spec.OperationTimeout budget (checked unconditionally on every reconcile
-	// in Reconcile, before dispatch reaches handlePrepared). Pre-gate time
-	// (Accepted→Prepared) is preserved by crediting only gated time, not
-	// resetting AcceptedTimestamp to now. A genuinely stuck higher-priority
-	// peer still ages out normally (its own AcceptedTimestamp is untouched by
-	// this), freeing this DD's slot once that peer times out or completes --
-	// so this can't cause indefinite starvation, only push the deadline out
-	// for as long as this DD is legitimately waiting its turn.
-	if dd.Status.AcceptedTimestamp != nil {
-		// Re-fetch immediately before writing: this path runs every
-		// RequeueAfterGated for as long as dd stays gated -- potentially many
-		// times over a long queue wait -- far more often than any other write
-		// in this reconciler, so it's the one most likely to collide with a
-		// concurrent external update (e.g. an annotation patch) and hit a
-		// resource-version conflict. A Get failure here only costs this one
-		// cycle's timeout-budget exemption, not the gating decision itself, so
-		// it's logged and skipped rather than propagated as a reconcile error.
-		latest := dd.DeepCopy()
-		if getErr := r.Get(ctx, client.ObjectKeyFromObject(dd), latest); getErr != nil {
-			logger.Error(getErr, "Failed to re-fetch DataDownload before advancing AcceptedTimestamp, skipping this cycle's advance")
-		} else if latest.Status.AcceptedTimestamp != nil {
-			now := time.Now()
-			if latest.Annotations == nil {
-				latest.Annotations = make(map[string]string)
-			}
-			gatedSinceStr, hasGatedSince := latest.Annotations[AnnotationGatedSince]
-			if !hasGatedSince {
-				// First gated pass: record when gating started. AcceptedTimestamp
-				// is NOT advanced yet -- the first interval's elapsed time will
-				// be credited on the next gated reconcile.
-				latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
-				logger.Info("First gated pass, recording gated-since timestamp")
-			} else {
-				// Subsequent gated pass: credit only the elapsed gated time.
-				gatedSince, parseErr := time.Parse(time.RFC3339, gatedSinceStr)
-				if parseErr != nil {
-					logger.Error(parseErr, "Failed to parse gated-since annotation, resetting")
-					latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
-				} else {
-					elapsed := now.Sub(gatedSince)
-					advanced := metav1.NewTime(latest.Status.AcceptedTimestamp.Add(elapsed))
-					latest.Status.AcceptedTimestamp = &advanced
-					latest.Annotations[AnnotationGatedSince] = now.UTC().Format(time.RFC3339)
-					logger.Info("Advancing AcceptedTimestamp by gated elapsed time",
-						"elapsed", elapsed.Round(time.Millisecond))
-				}
-			}
-			if err := r.Update(ctx, latest); err != nil {
-				return false, ctrl.Result{}, fmt.Errorf("failed to advance AcceptedTimestamp while gated: %w", err)
-			}
-			*dd = *latest
-		}
-	}
+	// The gate must not write dd. Any write bumps resourceVersion, and the
+	// For() watch passes every Update event through (its predicate only checks
+	// Spec.DataMover and the namespace), so the write would re-enqueue dd
+	// immediately and bypass RequeueAfterGated: a gated DD would re-reconcile
+	// several times per second for as long as it waits, and those
+	// self-triggered events can starve every other DataDownload of workers. A
+	// generation predicate wouldn't help either: without a status subresource,
+	// status writes bump generation too.
+	//
+	// Time spent gated therefore counts toward Spec.OperationTimeout. The plugin
+	// sets that from the restore's ItemOperationTimeout (capped at 24h), which
+	// Velero enforces from operation creation regardless of gating; once it
+	// expires Velero fails the operation, so exempting gated time here would
+	// only keep this DD running after its operation has already failed. A
+	// genuinely stuck higher-priority peer still ages out on its own deadline,
+	// freeing this DD's slot. No write is needed for progress while gated: the
+	// slot-freed Watch re-enqueues gated DDs when a peer frees a slot, and
+	// RequeueAfterGated below is only the missed-event safety net.
 	return true, ctrl.Result{RequeueAfter: RequeueAfterGated}, nil
 }
 
@@ -2216,15 +2176,12 @@ func (r *KubeVirtDataDownloadReconciler) checkConcurrentDataMoverLimit(ctx conte
 // List, so exactly the first MaxConcurrentDataMovers-ranked siblings ever
 // see a higher-priority count below the limit and proceed. As earlier-ranked
 // ones complete (leaving the active set), later-ranked siblings' count drops
-// and they get their turn. Ranking deliberately does NOT use
-// Status.AcceptedTimestamp: handlePrepared's gate-defer path advances that
-// field forward to exempt legitimate queue-wait time from
-// Spec.OperationTimeout (see the defer branch below), and CreationTimestamp
-// staying untouched by that is what keeps ranking a fixed, fair order
-// instead of one a deferred DD could perturb by continuing to wait. New
-// (pre-provisioning) is excluded from the count, same as the phase set the
-// full resource window (scratch/work/output PVCs, mover pod) actually
-// covers.
+// and they get their turn. Ranking uses CreationTimestamp rather than
+// Status.AcceptedTimestamp: CreationTimestamp is immutable, so the order stays
+// fixed for the life of the sibling set and no DD can perturb it by
+// continuing to wait. New (pre-provisioning) is excluded from the count, same
+// as the phase set the full resource window (scratch/work/output PVCs, mover
+// pod) actually covers.
 func (r *KubeVirtDataDownloadReconciler) countHigherPriorityActiveDataDownloads(ctx context.Context, dd *velerov2alpha1.DataDownload) (int, error) {
 	ddList := &velerov2alpha1.DataDownloadList{}
 	listOpts := []client.ListOption{
@@ -2370,11 +2327,6 @@ func (r *KubeVirtDataDownloadReconciler) SetupWithManager(mgr ctrl.Manager) erro
 		return fmt.Errorf("failed to register DataDownload prepared-phase index: %w", err)
 	}
 
-	maxConcurrent := r.MaxConcurrentReconciles
-	if maxConcurrent <= 0 {
-		maxConcurrent = DefaultMaxConcurrentReconciles
-	}
-
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&velerov2alpha1.DataDownload{}).
 		Watches(&velerov2alpha1.DataDownload{},
@@ -2382,9 +2334,7 @@ func (r *KubeVirtDataDownloadReconciler) SetupWithManager(mgr ctrl.Manager) erro
 			builder.WithPredicates(r.slotFreedPredicate()),
 		).
 		WithEventFilter(r.filterKubeVirtDataMoverDownload()).
-		WithOptions(controller.Options{
-			MaxConcurrentReconciles: maxConcurrent,
-		}).
+		WithOptions(dataMoverControllerOptions(r.MaxConcurrentReconciles)).
 		Named("kubevirt-datadownload").
 		Complete(r)
 }
